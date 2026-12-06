@@ -6,7 +6,6 @@
 #include <TJpg_Decoder.h>
 #include <U8g2_for_Adafruit_GFX.h>
 
-
 // ================= 引脚 =================
 #define PWDN_GPIO_NUM  -1
 #define RESET_GPIO_NUM -1
@@ -175,13 +174,17 @@ private:
     }
 };
 
-// ================= 全局 =================
+// ================= 全局变量 =================
 St7789Panel tft;
-int16_t g_ox = 0, g_oy = 0;
+int16_t g_ox = 0, g_oy = 0; 
 U8G2_FOR_ADAFRUIT_GFX u8g;
 Preferences prefs;
 sensor_t *sensor = nullptr;
 bool sdReady = false;
+
+// 全局提示框
+String globalToastMsg = "";
+uint32_t globalToastUntil = 0;
 
 // 摄像头参数
 int camRes = FRAMESIZE_VGA;
@@ -207,9 +210,9 @@ uint32_t recStartMs = 0;
 uint32_t lastRecFrameMs = 0;
 int recSegSec = 30;
 
-// 按键动作（1=无 2=拍照 3=录像 4=文件 5=系统 6=按键说明 7=切换页）
-int act1Click = 2, act1Double = 3, act1Triple = 4;
-int act2Click = 7, act2Double = 5, act2Triple = 6;
+// 按键动作
+int act1Click = 2, act1Double = 3, act1Triple = 3; 
+int act2Click = 7, act2Double = 5, act2Triple = 2; 
 
 // ================= 页面 =================
 enum Page {
@@ -233,8 +236,6 @@ int menuIdx = 0;
 int menuTop = 0;
 uint32_t lastPreviewMs = 0;
 uint32_t lastInfoMs = 0;
-String toastMsg = "";
-uint32_t toastUntil = 0;
 
 // 文件列表
 #define MAX_FILES 64
@@ -242,6 +243,32 @@ String fileList[MAX_FILES];
 int fileCount = 0;
 int fileIdx = 0;
 int fileTop = 0;
+
+// ================= 全局提示框 =================
+void showGlobalToast(const String &msg, uint32_t ms = 2000) {
+    globalToastMsg = msg;
+    globalToastUntil = millis() + ms;
+}
+
+void drawGlobalToast() {
+    if (globalToastMsg.length() == 0 || millis() > globalToastUntil) return;
+    
+    u8g.setFont(u8g2_font_wqy12_t_gb2312);
+    int w = u8g.getUTF8Width(globalToastMsg.c_str());
+    if (w <= 0) return;
+    
+    // 右上角绘制，距离右侧 10px
+    int x = 320 - w - 10;
+    if (x < 0) x = 0;
+    
+    // 白底（留出一点内边距）
+    tft.fillRect(x - 4, 4, w + 8, 18, 0xFFFF); 
+    // 黑字
+    u8g.setForegroundColor(0x0000);
+    u8g.setBackgroundColor(0xFFFF);
+    u8g.setCursor(x, 17);
+    u8g.print(globalToastMsg.c_str());
+}
 
 // ================= 按键状态机 =================
 struct Button {
@@ -256,8 +283,8 @@ struct Button {
     bool active;
 };
 
-Button b1 = {BUTTON1_GPIO, HIGH, HIGH, 0, 0, false, 0, 0, false};
-Button b2 = {BUTTON2_GPIO, HIGH, HIGH, 0, 0, false, 0, 0, false};
+struct Button b1 = {BUTTON1_GPIO, HIGH, HIGH, 0, 0, false, 0, 0, false};
+struct Button b2 = {BUTTON2_GPIO, HIGH, HIGH, 0, 0, false, 0, 0, false};
 
 #define DEBOUNCE_MS 25
 #define LONG_PRESS_MS 800
@@ -266,7 +293,8 @@ Button b2 = {BUTTON2_GPIO, HIGH, HIGH, 0, 0, false, 0, 0, false};
 void onButtonClick(int btn, int count);
 void onButtonLong(int btn);
 
-void scanButton(Button &b, int id) {
+// 修复编译错误：加上 struct 关键字
+void scanButton(struct Button &b, int id) {
     bool raw = digitalRead(b.pin);
     uint32_t now = millis();
     if (raw != b.lastRaw) { b.lastRaw = raw; b.lastChange = now; }
@@ -274,10 +302,10 @@ void scanButton(Button &b, int id) {
     bool ns = raw;
     if (ns != b.stable) {
         b.stable = ns;
-        if (!b.stable) { // 按下 LOW
+        if (!b.stable) { 
             b.pressStart = now;
             b.longFired = false;
-        } else { // 释放 HIGH
+        } else { 
             if (!b.longFired) {
                 b.clickCount++;
                 b.lastClick = now;
@@ -299,21 +327,7 @@ void scanButton(Button &b, int id) {
     }
 }
 
-// ================= 工具 =================
-void showToast(const String &msg, uint32_t ms = 1500) {
-    toastMsg = msg;
-    toastUntil = millis() + ms;
-}
-
-void drawToast() {
-    if (millis() >= toastUntil || toastMsg.length() == 0) return;
-    tft.fillRect(0, 200, 320, 22, C_GRAY);
-    u8g.setForegroundColor(C_FG);
-    u8g.setBackgroundColor(C_GRAY);
-    u8g.setCursor(6, 215);
-    u8g.print(toastMsg.c_str());
-}
-
+// ================= 工具函数 =================
 String fmtRes(int v) {
     switch (v) {
         case FRAMESIZE_QVGA: return "QVGA 320x240";
@@ -392,6 +406,7 @@ bool initCamera() {
 
 bool applyCameraSettings() {
     if (!sensor) return false;
+    if (sensor->set_framesize) sensor->set_framesize(sensor, (framesize_t)camRes);
     if (sensor->set_brightness) sensor->set_brightness(sensor, camBri);
     if (sensor->set_contrast) sensor->set_contrast(sensor, camCon);
     if (sensor->set_saturation) sensor->set_saturation(sensor, camSat);
@@ -438,6 +453,127 @@ String genPath(const char* prefix, const char* ext) {
     return String("");
 }
 
+// ================= 拍照 / 录像 =================
+bool saveSnapshot() {
+    if (!sdReady) { showGlobalToast("拍照失败：SD未挂载"); return false; }
+    camera_fb_t *fb = esp_camera_fb_get();
+    if (!fb) { showGlobalToast("拍照失败：取帧异常"); return false; }
+    String path = genPath("snap", "jpg");
+    if (path.length() == 0) { esp_camera_fb_return(fb); showGlobalToast("拍照失败：文件名生成失败"); return false; }
+    File f = SD_MMC.open(path, "w");
+    if (!f) { esp_camera_fb_return(fb); showGlobalToast("拍照失败：创建文件失败"); return false; }
+    size_t w = f.write(fb->buf, fb->len);
+    f.close();
+    esp_camera_fb_return(fb);
+    if (w != fb->len) { SD_MMC.remove(path); showGlobalToast("拍照失败：写入不完整"); return false; }
+    showGlobalToast("拍照成功");
+    return true;
+}
+
+void startRecording() {
+    if (!sdReady) { showGlobalToast("录像失败：SD未挂载"); return; }
+    if (recording) return;
+    String path = genPath("rec", "mjpeg");
+    if (path.length() == 0) { showGlobalToast("录像失败：文件名生成失败"); return; }
+    recFile = SD_MMC.open(path, "w");
+    if (!recFile) { showGlobalToast("录像失败：创建文件失败"); return; }
+    recording = true;
+    recFrames = 0;
+    recStartMs = millis();
+    lastRecFrameMs = 0;
+}
+
+void stopRecording() {
+    if (!recording) return;
+    recording = false;
+    if (recFile) recFile.close();
+}
+
+void processRecording() {
+    if (!recording) return;
+    uint32_t now = millis();
+    if ((uint32_t)(now - lastRecFrameMs) < 150) return;
+    lastRecFrameMs = now;
+    camera_fb_t *fb = esp_camera_fb_get();
+    if (!fb) return;
+    if (recFile) {
+        size_t w = recFile.write(fb->buf, fb->len);
+        if (w != fb->len) {
+            esp_camera_fb_return(fb);
+            stopRecording();
+            showGlobalToast("录像失败：SD写入异常");
+            return;
+        }
+        recFrames++;
+    }
+    esp_camera_fb_return(fb);
+    if (recSegSec > 0 && (millis() - recStartMs) >= (uint32_t)recSegSec * 1000UL) {
+        stopRecording();
+    }
+}
+
+// ================= 预览绘制 =================
+void renderPreview() {
+    uint32_t now = millis();
+    if ((uint32_t)(now - lastPreviewMs) < tftInterval) return;
+    lastPreviewMs = now;
+
+    camera_fb_t *fb = esp_camera_fb_get();
+    if (!fb) return;
+
+    static uint16_t lastW = 0, lastH = 0;
+    if (fb->width != lastW || fb->height != lastH) {
+        tft.fillScreen(C_BG);
+        lastW = fb->width;
+        lastH = fb->height;
+    }
+
+    uint8_t scale = 1;
+    if (tftFill) {
+        for (uint8_t c = 1; c <= 8; c *= 2) {
+            uint16_t cw = (fb->width + c - 1) / c;
+            uint16_t ch = (fb->height + c - 1) / c;
+            if (cw < 320 || ch < 240) break;
+            scale = c;
+        }
+    } else {
+        while (scale < 8 &&
+               ((fb->width + scale - 1) / scale > 320 ||
+                (fb->height + scale - 1) / scale > 240)) scale *= 2;
+    }
+    uint16_t rw = (fb->width + scale - 1) / scale;
+    uint16_t rh = (fb->height + scale - 1) / scale;
+    
+    g_ox = (320 - rw) / 2;
+    g_oy = (240 - rh) / 2;
+
+    TJpgDec.setJpgScale(scale);
+    TJpgDec.drawJpg(0, 0, fb->buf, fb->len);
+    esp_camera_fb_return(fb);
+
+    // 左上角显示录像红点与计时
+    if (recording) {
+        // 闪烁的红点 (每 500ms 切换一次显示)
+        if ((millis() / 500) % 2 == 0) {
+            tft.fillRect(6, 8, 6, 6, 0xF800); 
+        } else {
+            // 为了不遮挡背景，清除红点区域
+            tft.fillRect(6, 8, 6, 6, C_BG); // 如果视频底部是深色，此处可以考虑用平均色，但尽量简单
+        }
+        
+        u8g.setForegroundColor(0xFFFF); 
+        u8g.setBackgroundColor(0xF800); // 红底白字
+        u8g.setCursor(16, 16);
+        uint32_t sec = (millis() - recStartMs) / 1000;
+        char buf[32];
+        sprintf(buf, "录像中 %02d:%02d", sec / 60, sec % 60);
+        u8g.print(buf);
+    }
+
+    // 绘制右上角全局提示
+    drawGlobalToast();
+}
+
 // ================= 绘图辅助 =================
 void drawHeader(const char* title) {
     tft.fillRect(0, 0, 320, 24, C_SEL);
@@ -467,119 +603,6 @@ void drawItem(int row, const String &text, bool selected) {
 
 void clearBody() { tft.fillRect(0, 24, 320, 198, C_BG); }
 
-// ================= 拍照 / 录像 =================
-bool saveSnapshot() {
-    if (!sdReady) { showToast("SD未挂载"); return false; }
-    camera_fb_t *fb = esp_camera_fb_get();
-    if (!fb) { showToast("取帧失败"); return false; }
-    String path = genPath("snap", "jpg");
-    if (path.length() == 0) { esp_camera_fb_return(fb); showToast("生成文件名失败"); return false; }
-    File f = SD_MMC.open(path, "w");
-    if (!f) { esp_camera_fb_return(fb); showToast("创建文件失败"); return false; }
-    size_t w = f.write(fb->buf, fb->len);
-    f.close();
-    esp_camera_fb_return(fb);
-    if (w != fb->len) { SD_MMC.remove(path); showToast("写入不完整"); return false; }
-    showToast("已保存 " + path);
-    return true;
-}
-
-void startRecording() {
-    if (!sdReady) { showToast("SD未挂载"); return; }
-    if (recording) return;
-    String path = genPath("rec", "mjpeg");
-    if (path.length() == 0) { showToast("生成文件名失败"); return; }
-    recFile = SD_MMC.open(path, "w");
-    if (!recFile) { showToast("创建文件失败"); return; }
-    recording = true;
-    recFrames = 0;
-    recStartMs = millis();
-    lastRecFrameMs = 0;
-    showToast("录像开始");
-}
-
-void stopRecording() {
-    if (!recording) return;
-    recording = false;
-    if (recFile) recFile.close();
-    showToast("录像停止 " + String(recFrames) + "帧");
-}
-
-void processRecording() {
-    if (!recording) return;
-    uint32_t now = millis();
-    if ((uint32_t)(now - lastRecFrameMs) < 150) return;
-    lastRecFrameMs = now;
-    camera_fb_t *fb = esp_camera_fb_get();
-    if (!fb) return;
-    if (recFile) {
-        size_t w = recFile.write(fb->buf, fb->len);
-        if (w != fb->len) {
-            esp_camera_fb_return(fb);
-            stopRecording();
-            showToast("录像写入失败");
-            return;
-        }
-        recFrames++;
-    }
-    esp_camera_fb_return(fb);
-    if (recSegSec > 0 && (millis() - recStartMs) >= (uint32_t)recSegSec * 1000UL) {
-        stopRecording();
-    }
-}
-
-// ================= 预览 =================
-bool tftJpegOut(int16_t x, int16_t y, uint16_t w, uint16_t h, uint16_t *pixels) {
-    tft.pushRgb565(x, y + 24, w, h, pixels);
-    return true;
-}
-
-void renderPreview() {
-    uint32_t now = millis();
-    if ((uint32_t)(now - lastPreviewMs) < tftInterval) return;
-    lastPreviewMs = now;
-    camera_fb_t *fb = esp_camera_fb_get();
-    if (!fb) return;
-    uint8_t scale = 1;
-    if (tftFill) {
-        for (uint8_t c = 1; c <= 8; c *= 2) {
-            uint16_t cw = (fb->width + c - 1) / c;
-            uint16_t ch = (fb->height + c - 1) / c;
-            if (cw < 320 || ch < 198) break;
-            scale = c;
-        }
-    } else {
-        while (scale < 8 &&
-               ((fb->width + scale - 1) / scale > 320 ||
-                (fb->height + scale - 1) / scale > 198)) scale *= 2;
-    }
-    uint16_t rw = (fb->width + scale - 1) / scale;
-    uint16_t rh = (fb->height + scale - 1) / scale;
-    int16_t ox = (320 - rw) / 2;
-    int16_t oy = 24 + (198 - rh) / 2;
-    tft.fillRect(0, 24, 320, 198, C_BG);
-    TJpgDec.setJpgScale(scale);
-    TJpgDec.setCallback([](int16_t x, int16_t y, uint16_t w, uint16_t h, uint16_t *p) {
-        int16_t ox = (320 - (w + x * 2)) / 2; // 由外部偏移，这里用简单方式
-        return true;
-    });
-    // 简化：直接绘制到居中位置（先算好偏移，TJpg 回调里加）
-    static int16_t s_ox = 0, s_oy = 0;
-    s_ox = ox; s_oy = oy;
-    TJpgDec.setCallback([](int16_t x, int16_t y, uint16_t w, uint16_t h, uint16_t *p) -> bool {
-        extern int16_t g_ox, g_oy;
-        tft.pushRgb565(x + g_ox, y + g_oy, w, h, p);
-        return true;
-    });
-    // 上面的 lambda 捕获静态变量不可行，改用全局：
-    // 为了可编译，改为全局偏移
-    g_ox = ox; g_oy = oy;
-    TJpgDec.drawJpg(0, 0, fb->buf, fb->len);
-    esp_camera_fb_return(fb);
-}
-
-
-
 // ================= 页面渲染 =================
 void renderRoot();
 void renderCam();
@@ -608,6 +631,7 @@ void renderPage() {
         case PG_ABOUT: renderAbout(); break;
         default: break;
     }
+    drawGlobalToast(); // 菜单重绘最后叠加提示
 }
 
 void renderRoot() {
@@ -763,11 +787,10 @@ void renderKeyHelp() {
     drawItem(2, "按键2短按: 下移", false);
     drawItem(3, "按键1长按: 确认", false);
     drawItem(4, "按键2长按: 返回", false);
-    drawItem(5, "主界面：", false);
-    drawItem(6, "按键1单击: " + fmtAct(act1Click), false);
-    drawItem(7, "按键1双击: " + fmtAct(act1Double), false);
-    drawItem(8, "按键1三击: " + fmtAct(act1Triple), false);
-    drawItem(9, "按键2单击: " + fmtAct(act2Click), false);
+    drawItem(5, "视频流界面：", false);
+    drawItem(6, "按键1短按: 开始/停止录像", false);
+    drawItem(7, "按键2短按: 立即拍照", false);
+    drawItem(8, "按键1长按: 打开菜单", false);
     drawFooter("按键2长按返回");
 }
 
@@ -805,10 +828,12 @@ void gotoPage(Page p) {
     menuTop = 0;
     if (p == PG_FILES) scanFiles();
     tft.fillScreen(C_BG);
-    renderPage();
+    if (p != PG_PREVIEW) {
+        renderPage();
+    } else {
+        lastPreviewMs = 0; 
+    }
 }
-
-void enterRoot() { gotoPage(PG_ROOT); }
 
 void adjustValue(int dir) {
     if (curPage == PG_CAM) {
@@ -918,8 +943,8 @@ void loadSettings() {
     tftRot = prefs.getInt("rot", 1); tftFill = prefs.getBool("fill", true);
     tftInterval = prefs.getInt("intv", 500); recSegSec = prefs.getInt("seg", 30);
     act1Click = prefs.getInt("a1c", 2); act1Double = prefs.getInt("a1d", 3);
-    act1Triple = prefs.getInt("a1t", 4); act2Click = prefs.getInt("a2c", 7);
-    act2Double = prefs.getInt("a2d", 5); act2Triple = prefs.getInt("a2t", 6);
+    act1Triple = prefs.getInt("a1t", 3); act2Click = prefs.getInt("a2c", 7);
+    act2Double = prefs.getInt("a2d", 5); act2Triple = prefs.getInt("a2t", 2);
 }
 
 void confirmCurrent() {
@@ -959,7 +984,8 @@ void confirmCurrent() {
     } else if (curPage == PG_RECORD) {
         if (menuIdx == 0) { saveSnapshot(); renderRecord(); return; }
         if (menuIdx == 1) {
-            if (recording) stopRecording(); else startRecording();
+            if (recording) { stopRecording(); showGlobalToast("已停止录像"); } 
+            else { startRecording(); showGlobalToast("开始录像"); }
             renderRecord();
             return;
         }
@@ -973,7 +999,6 @@ void confirmCurrent() {
         String low = fileList[fileIdx];
         low.toLowerCase();
         if (low.endsWith(".jpg")) {
-            // 预览 JPEG 到 TFT
             File f = SD_MMC.open(path, "r");
             if (f) {
                 size_t sz = f.size();
@@ -982,18 +1007,18 @@ void confirmCurrent() {
                     f.read(buf, sz);
                     f.close();
                     uint8_t scale = 1;
-                    while (scale < 8 && (640 / scale > 320 || 480 / scale > 198)) scale *= 2;
-                    tft.fillRect(0, 24, 320, 198, C_BG);
+                    while (scale < 8 && (640 / scale > 320 || 480 / scale > 240)) scale *= 2;
+                    tft.fillScreen(C_BG);
                     TJpgDec.setJpgScale(scale);
-                    g_ox = 0; g_oy = 24;
+                    g_ox = 0; g_oy = 0;
                     TJpgDec.drawJpg(0, 0, buf, sz);
                     free(buf);
-                    showToast("预览 " + fileList[fileIdx], 2500);
+                    showGlobalToast("预览图片", 2000);
                     delay(1500);
                 }
             }
         } else {
-            showToast("MJPEG 无法预览", 1500);
+            showGlobalToast("无法预览", 1500);
         }
         renderFiles();
     } else if (curPage == PG_KEYSET) {
@@ -1009,7 +1034,7 @@ void backAction() {
         String path = "/" + fileList[fileIdx];
         if (SD_MMC.exists(path)) {
             SD_MMC.remove(path);
-            showToast("已删除 " + fileList[fileIdx]);
+            showGlobalToast("已删除文件");
             scanFiles();
             renderFiles();
             return;
@@ -1025,35 +1050,53 @@ void runAction(int act) {
     switch (act) {
         case 1: break;
         case 2: saveSnapshot(); break;
-        case 3: recording ? stopRecording() : startRecording(); break;
+        case 3: 
+            if (recording) { stopRecording(); showGlobalToast("按键动作：停止录像"); } 
+            else { startRecording(); showGlobalToast("按键动作：开始录像"); }
+            break;
         case 4: gotoPage(PG_FILES); break;
         case 5: gotoPage(PG_SYSINFO); break;
         case 6: gotoPage(PG_KEYHELP); break;
-        case 7: /* 切换页面 */ gotoPage(curPage == PG_PREVIEW ? PG_ROOT : PG_PREVIEW); break;
+        case 7: gotoPage(curPage == PG_PREVIEW ? PG_ROOT : PG_PREVIEW); break;
     }
 }
 
 void onButtonClick(int btn, int count) {
     if (curPage == PG_PREVIEW) {
-        int act = 1;
-        if (btn == 0) {
-            if (count == 1) act = act1Click;
-            else if (count == 2) act = act1Double;
-            else if (count >= 3) act = act1Triple;
+        if (btn == 0 && count == 1) { 
+            // 按键1单击：直接录像切换
+            if (recording) {
+                stopRecording();
+                showGlobalToast("按键1：停止录像");
+            } else {
+                startRecording();
+                if (recording) showGlobalToast("按键1：开始录像");
+            }
+        } else if (btn == 1 && count == 1) { 
+            // 按键2单击：直接拍照
+            if (saveSnapshot()) {
+                showGlobalToast("按键2：拍照成功");
+            }
         } else {
-            if (count == 1) act = act2Click;
-            else if (count == 2) act = act2Double;
-            else if (count >= 3) act = act2Triple;
+            // 其他多击或长按等处理
+            if (btn == 0) {
+                if (count == 2) { showGlobalToast("按键1双击"); runAction(act1Double); }
+                else if (count >= 3) { showGlobalToast("按键1三击"); runAction(act1Triple); }
+            } else {
+                if (count == 2) { showGlobalToast("按键2双击"); runAction(act2Double); }
+                else if (count >= 3) { showGlobalToast("按键2三击"); runAction(act2Triple); }
+            }
         }
-        runAction(act);
         return;
     }
-    // 菜单内：短按仅上/下移
+    // 菜单内逻辑
     if (btn == 0) {
+        showGlobalToast("按键1：上移");
         if (menuIdx > 0) menuIdx--;
         if (curPage == PG_FILES && fileIdx > 0) fileIdx--;
         renderPage();
     } else {
+        showGlobalToast("按键2：下移");
         int maxIdx = 0;
         if (curPage == PG_ROOT) maxIdx = 9;
         else if (curPage == PG_CAM) maxIdx = 6;
@@ -1074,12 +1117,11 @@ void onButtonClick(int btn, int count) {
 
 void onButtonLong(int btn) {
     if (curPage == PG_PREVIEW) {
-        if (btn == 0) gotoPage(PG_ROOT);
-        else { /* 按键2长按无操作 */ }
+        if (btn == 0) { showGlobalToast("按键1长按：打开菜单"); gotoPage(PG_ROOT); }
         return;
     }
-    if (btn == 0) confirmCurrent();
-    else backAction();
+    if (btn == 0) { showGlobalToast("按键1长按：确认"); confirmCurrent(); }
+    else { showGlobalToast("按键2长按：返回"); backAction(); }
 }
 
 // ================= setup/loop =================
@@ -1116,14 +1158,13 @@ void setup() {
         return true;
     });
 
-    gotoPage(PG_ROOT);
-    showToast(sdReady ? "启动完成" : "SD未挂载，请检查", 2500);
+    gotoPage(PG_PREVIEW);
 }
 
 void loop() {
     scanButton(b1, 0);
     scanButton(b2, 1);
-    processRecording();
+    processRecording(); // 放在全局，即使切换到菜单，后台依然会持续写入视频流
 
     if (curPage == PG_PREVIEW) {
         renderPreview();
@@ -1131,13 +1172,16 @@ void loop() {
         if (millis() - lastInfoMs > 1000) {
             lastInfoMs = millis();
             renderSysInfo();
+            drawGlobalToast();
         }
     }
-    if (toastMsg.length() && millis() >= toastUntil) {
-        toastMsg = "";
-        if (curPage != PG_PREVIEW) renderPage();
-    } else if (toastMsg.length() && curPage == PG_PREVIEW) {
-        // 预览页叠加 toast 简化为不叠加
+
+    // 全局提示框超时自动擦除
+    if (globalToastMsg.length() > 0 && millis() >= globalToastUntil) {
+        globalToastMsg = "";
+        if (curPage != PG_PREVIEW) {
+            renderPage(); // 菜单页需要重绘擦除提示背景
+        }
     }
 
     delay(5);
