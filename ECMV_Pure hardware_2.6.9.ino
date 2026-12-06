@@ -6,7 +6,7 @@
 #include <TJpg_Decoder.h>
 #include <U8g2_for_Adafruit_GFX.h>
 
-// ================= 引脚 =================
+// ================= 引脚 ================
 #define PWDN_GPIO_NUM  -1
 #define RESET_GPIO_NUM -1
 #define XCLK_GPIO_NUM  15
