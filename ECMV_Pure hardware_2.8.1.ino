@@ -8,7 +8,7 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
 #include <freertos/task.h>
-#include <driver/i2s.h> // 新增：I2S 音频驱动
+#include <driver/i2s.h>
 
 // ================= 引脚 =================
 #define PWDN_GPIO_NUM  -1
@@ -40,7 +40,7 @@
 #define SD_CMD_PIN 38
 #define SD_D0_PIN  40
 
-// ================= 麦克风引脚 (请根据你的板子实际情况修改) =================
+// ================= 麦克风引脚 (根据你的板子修改) =================
 #define I2S_MIC_SCK  41
 #define I2S_MIC_WS   42
 #define I2S_MIC_SD   2
@@ -168,9 +168,8 @@ uint8_t tftRot = 1;
 bool tftFill = true;
 uint16_t tftInterval = 333; 
 
-// 录音/录像状态
-bool recording = false;       // 视频录制
-bool micRecording = false;    // 麦克风录制
+bool recording = false;       
+bool micRecording = false;    
 File recFile;
 File micFile;
 uint32_t recFrames = 0;
@@ -178,6 +177,7 @@ uint32_t recStartMs = 0;
 uint32_t lastRecFrameMs = 0;
 uint32_t audioDataSize = 0;
 int recSegSec = 30;
+int recMode = 0; // 0: 视频+音频, 1: 仅视频
 
 enum Page {
     PG_PREVIEW = 0, PG_ROOT, PG_CAM, PG_EXPOSURE, PG_IMAGE, PG_SCREEN, PG_RECORD, PG_FILES, PG_KEYHELP, PG_SYSINFO, PG_ABOUT, PG_VOICE
@@ -194,7 +194,15 @@ int fileCount = 0;
 int fileIdx = 0;
 int fileTop = 0;
 
-// ================= 双核写卡任务 (核心 0) =================
+// ================= 函数前置声明 (修复编译报错) =================
+void loadSettings();
+void saveSettings();
+void ensureDirs();
+String getNextVideoFolder();
+String getNextPhotoPath();
+String getNextAudioPath();
+
+// ================= 双核写卡任务 =================
 QueueHandle_t recQueue;
 struct CamFrame { camera_fb_t *fb; };
 volatile bool recWriteError = false;
@@ -213,15 +221,84 @@ void RecordTask(void *pvParameters) {
     }
 }
 
-// ================= 前置声明 =================
-void renderPage();
-void renderFiles();
-void drawStatusBar();
-void scanFiles();
-void gotoPage(Page p);
-void showGlobalToast(const String &msg, uint32_t ms);
+// ================= 目录与文件系统 =================
+void ensureDirs() {
+    if (!SD_MMC.exists("/photos")) SD_MMC.mkdir("/photos");
+    if (!SD_MMC.exists("/video")) SD_MMC.mkdir("/video");
+    if (!SD_MMC.exists("/Audio")) SD_MMC.mkdir("/Audio");
+}
 
-// ================= 音频 WAV 处理 =================
+String getNextVideoFolder() {
+    int maxNum = 0;
+    File root = SD_MMC.open("/video");
+    if (root) {
+        File file = root.openNextFile();
+        while (file) {
+            if (file.isDirectory()) {
+                String name = file.name();
+                int idx = name.lastIndexOf("VID_");
+                if (idx != -1) {
+                    int num = name.substring(idx + 4).toInt();
+                    if (num > maxNum) maxNum = num;
+                }
+            }
+            file = root.openNextFile();
+        }
+        root.close();
+    }
+    char buf[32];
+    snprintf(buf, sizeof(buf), "/video/VID_%05d", maxNum + 1);
+    SD_MMC.mkdir(buf);
+    return String(buf);
+}
+
+String getNextPhotoPath() {
+    int maxNum = 0;
+    File root = SD_MMC.open("/photos");
+    if (root) {
+        File file = root.openNextFile();
+        while (file) {
+            if (!file.isDirectory()) {
+                String name = file.name();
+                int idx = name.lastIndexOf("IMG_");
+                if (idx != -1) {
+                    int num = name.substring(idx + 4).toInt();
+                    if (num > maxNum) maxNum = num;
+                }
+            }
+            file = root.openNextFile();
+        }
+        root.close();
+    }
+    char buf[32];
+    snprintf(buf, sizeof(buf), "/photos/IMG_%05d.jpg", maxNum + 1);
+    return String(buf);
+}
+
+String getNextAudioPath() {
+    int maxNum = 0;
+    File root = SD_MMC.open("/Audio");
+    if (root) {
+        File file = root.openNextFile();
+        while (file) {
+            if (!file.isDirectory()) {
+                String name = file.name();
+                int idx = name.lastIndexOf("AUD_");
+                if (idx != -1) {
+                    int num = name.substring(idx + 4).toInt();
+                    if (num > maxNum) maxNum = num;
+                }
+            }
+            file = root.openNextFile();
+        }
+        root.close();
+    }
+    char buf[32];
+    snprintf(buf, sizeof(buf), "/Audio/AUD_%05d.wav", maxNum + 1);
+    return String(buf);
+}
+
+// ================= 音频处理 =================
 void writeWavHeader(File &file, uint32_t dataSize) {
     uint8_t header[44];
     header[0] = 'R'; header[1] = 'I'; header[2] = 'F'; header[3] = 'F';
@@ -230,14 +307,14 @@ void writeWavHeader(File &file, uint32_t dataSize) {
     header[8] = 'W'; header[9] = 'A'; header[10] = 'V'; header[11] = 'E';
     header[12] = 'f'; header[13] = 'm'; header[14] = 't'; header[15] = ' ';
     header[16] = 16; header[17] = 0; header[18] = 0; header[19] = 0;
-    header[20] = 1; header[21] = 0; // PCM
-    header[22] = 1; header[23] = 0; // Mono
+    header[20] = 1; header[21] = 0; 
+    header[22] = 1; header[23] = 0; 
     uint32_t sampleRate = 16000;
     header[24] = sampleRate & 0xFF; header[25] = (sampleRate >> 8) & 0xFF; header[26] = (sampleRate >> 16) & 0xFF; header[27] = (sampleRate >> 24) & 0xFF;
     uint32_t byteRate = sampleRate * 2; 
     header[28] = byteRate & 0xFF; header[29] = (byteRate >> 8) & 0xFF; header[30] = (byteRate >> 16) & 0xFF; header[31] = (byteRate >> 24) & 0xFF;
-    header[32] = 2; header[33] = 0; // Block align
-    header[34] = 16; header[35] = 0; // Bits per sample
+    header[32] = 2; header[33] = 0; 
+    header[34] = 16; header[35] = 0; 
     header[36] = 'd'; header[37] = 'a'; header[38] = 't'; header[39] = 'a';
     header[40] = dataSize & 0xFF; header[41] = (dataSize >> 8) & 0xFF; header[42] = (dataSize >> 16) & 0xFF; header[43] = (dataSize >> 24) & 0xFF;
     file.write(header, 44);
@@ -346,6 +423,15 @@ void drawDeleteConfirm() {
     u8g.setCursor(45, 140); u8g.print("按键1: 确认   按键2: 取消");
 }
 
+void drawMicIcon(int cx, int cy) {
+    tft.drawRoundRect(cx - 8, cy - 20, 16, 24, 8, C_FG);
+    tft.drawLine(cx - 12, cy, cx - 12, cy + 6, C_FG);
+    tft.drawLine(cx + 12, cy, cx + 12, cy + 6, C_FG);
+    tft.drawLine(cx - 12, cy + 6, cx + 12, cy + 6, C_FG);
+    tft.drawLine(cx, cy + 6, cx, cy + 14, C_FG);
+    tft.drawLine(cx - 6, cy + 14, cx + 6, cy + 14, C_FG);
+}
+
 // ================= 按键状态机 =================
 struct Button { uint8_t pin; bool lastRaw; bool stable; uint32_t lastChange; uint32_t pressStart; bool longFired; };
 struct Button b1 = {BUTTON1_GPIO, HIGH, HIGH, 0, 0, false};
@@ -407,25 +493,15 @@ bool initSD() {
     if (!SD_MMC.setPins(SD_CLK_PIN, SD_CMD_PIN, SD_D0_PIN)) return false;
     if (!SD_MMC.begin("/sdcard", true)) return false;
     if (SD_MMC.cardType() == CARD_NONE) { SD_MMC.end(); return false; }
+    ensureDirs();
     return true;
-}
-
-String genPath(const char* prefix, const char* ext) {
-    char buf[48];
-    for (int i = 0; i < 200; i++) {
-        uint32_t n = esp_random();
-        snprintf(buf, sizeof(buf), "/%s_%08lX.%s", prefix, (unsigned long)n, ext);
-        if (!SD_MMC.exists(buf)) return String(buf);
-    }
-    return String("");
 }
 
 bool saveSnapshot() {
     if (!sdReady) { showGlobalToast("拍照失败: SD未挂载"); return false; }
     camera_fb_t *fb = esp_camera_fb_get();
-    if (!fb) { showGlobalToast("拍照失败: 取帧异常"); return false; }
-    String path = genPath("snap", "jpg");
-    if (path.length() == 0) { esp_camera_fb_return(fb); return false; }
+    if (!fb) { showGlobalToast("拍照失败"); return false; }
+    String path = getNextPhotoPath();
     File f = SD_MMC.open(path, "w");
     if (!f) { esp_camera_fb_return(fb); return false; }
     
@@ -438,43 +514,36 @@ bool saveSnapshot() {
     return true;
 }
 
-// 启动视频+音频同步录制
 void startRecording() {
     if (!sdReady) { showGlobalToast("录像失败: SD未挂载"); return; }
     if (recording) return;
     
-    // 使用相同的时间戳命名（同名视频和音频，方便后期合并）
-    uint32_t n = esp_random();
-    char vidPath[48], audPath[48];
-    snprintf(vidPath, sizeof(vidPath), "/VID_%08lX.mjpeg", (unsigned long)n);
-    snprintf(audPath, sizeof(audPath), "/VID_%08lX.wav", (unsigned long)n);
+    String folder = getNextVideoFolder();
+    String vidPath = folder + "/VID.mjpeg";
+    String audPath = folder + "/VID.wav";
     
     recFile = SD_MMC.open(vidPath, "w");
-    if (!recFile) { showGlobalToast("创建视频失败"); return; }
+    if (!recFile) { showGlobalToast("创建失败"); return; }
     
-    // 同步启动音频录制
-    startMicRecord(String(audPath));
+    if (recMode == 0) startMicRecord(audPath);
     
     recording = true; recFrames = 0; recStartMs = millis(); lastRecFrameMs = 0;
     recWriteError = false;
-    showGlobalToast("开始音视频录制");
+    showGlobalToast(recMode == 0 ? "开始音视频录制" : "开始视频录制");
 }
 
-// 停止视频+音频
 void stopRecording() {
     if (!recording) return;
-    
     recording = false; 
-    stopMicRecord(); // 停止并保存音频
+    if (micRecording) stopMicRecord();
     
     showGlobalToast("正在保存...");
-    
     CamFrame frame;
     while (xQueueReceive(recQueue, &frame, 0) == pdTRUE) esp_camera_fb_return(frame.fb);
     if (recFile) { recFile.flush(); recFile.close(); }
     
     if (recWriteError) showGlobalToast("保存异常", 3000);
-    else showGlobalToast("录像音频已保存", 3000); 
+    else showGlobalToast("录像保存成功", 3000); 
 }
 
 void processRecording() {
@@ -488,10 +557,9 @@ void processRecording() {
     if (xQueueSend(recQueue, &frame, 0) != pdTRUE) esp_camera_fb_return(fb);
 }
 
-// 独立录音笔功能
 void startVoiceRecord() {
     if (!sdReady) { showGlobalToast("SD未挂载"); return; }
-    String path = genPath("AUD", "wav");
+    String path = getNextAudioPath();
     startMicRecord(path);
     if (micRecording) {
         recStartMs = millis();
@@ -553,9 +621,6 @@ void renderPreview() {
 // ================= 页面渲染 =================
 void renderRoot();
 void renderCam();
-void renderExposure();
-void renderImage();
-void renderScreen();
 void renderRecord();
 void renderKeyHelp();
 void renderSysInfo();
@@ -564,11 +629,13 @@ void renderVoice();
 
 void renderPage() {
     switch (curPage) {
-        case PG_ROOT: renderRoot(); break; case PG_CAM: renderCam(); break;
-        case PG_EXPOSURE: renderExposure(); break; case PG_IMAGE: renderImage(); break;
-        case PG_SCREEN: renderScreen(); break; case PG_RECORD: renderRecord(); break;
-        case PG_FILES: renderFiles(); break; case PG_KEYHELP: renderKeyHelp(); break;
-        case PG_SYSINFO: renderSysInfo(); break; case PG_ABOUT: renderAbout(); break;
+        case PG_ROOT: renderRoot(); break; 
+        case PG_CAM: renderCam(); break;
+        case PG_RECORD: renderRecord(); break;
+        case PG_FILES: renderFiles(); break; 
+        case PG_KEYHELP: renderKeyHelp(); break;
+        case PG_SYSINFO: renderSysInfo(); break; 
+        case PG_ABOUT: renderAbout(); break;
         case PG_VOICE: renderVoice(); break;
         default: break;
     }
@@ -576,49 +643,71 @@ void renderPage() {
 }
 
 void renderRoot() {
-    const char* items[] = { "进入相机预览", "录音笔模式", "摄像头设置", "曝光增益", "图像校正", "屏幕设置", "拍摄与录像", "文件管理", "系统信息", "按键说明" };
+    const char* items[] = { "进入相机预览", "录音笔模式", "摄像头设置", "拍摄与录像设置", "文件管理", "系统信息", "关于", "按键说明" };
     drawHeader("主菜单"); clearBody();
-    for (int i = 0; i < 10; i++) drawItem(i, items[i], i == menuIdx);
+    for (int i = 0; i < 8; i++) drawItem(i, items[i], i == menuIdx);
 }
+
 void renderCam() {
     String v[] = { "分辨率: " + String(camRes), "JPEG画质: " + String(camQual), "亮度: " + String(camBri), "对比度: " + String(camCon), "饱和度: " + String(camSat), "白平衡: " + String(camWb), "返回" };
     drawHeader("摄像头设置"); clearBody();
     for (int i = 0; i < 7; i++) drawItem(i, v[i], i == menuIdx);
 }
-void renderExposure() {
-    String v[] = { "自动白平衡: " + String(0), "自动曝光: " + String(1), "返回" };
-    drawHeader("曝光与增益"); clearBody();
-    for (int i = 0; i < 3; i++) drawItem(i, v[i], i == menuIdx);
-}
-void renderImage() {
-    String v[] = { "水平镜像: " + String(0), "垂直翻转: " + String(0), "返回" };
-    drawHeader("图像校正"); clearBody();
-    for (int i = 0; i < 3; i++) drawItem(i, v[i], i == menuIdx);
-}
-void renderScreen() {
-    String v[] = { "方向: " + String(tftRot), "填充模式: " + String(tftFill ? "全屏裁切" : "完整适配"), "刷新间隔: " + String(tftInterval) + "ms", "返回" };
-    drawHeader("屏幕设置"); clearBody();
-    for (int i = 0; i < 4; i++) drawItem(i, v[i], i == menuIdx);
-}
+
 void renderRecord() {
-    String v[] = { "立即拍照", recording ? "停止录像" : "开始录像", "分段时长: " + String(recSegSec) + "秒", "返回" };
+    String v[] = { 
+        "立即拍照", 
+        recording ? "停止录像" : "开始录像", 
+        "录像模式: " + String(recMode == 0 ? "视频+音频" : "仅视频"),
+        "分段时长: " + String(recSegSec) + "秒", 
+        "返回" 
+    };
     drawHeader("拍摄与录像"); clearBody();
-    for (int i = 0; i < 4; i++) drawItem(i, v[i], i == menuIdx);
+    for (int i = 0; i < 5; i++) drawItem(i, v[i], i == menuIdx);
 }
+
 void scanFiles() {
     fileCount = 0; fileIdx = 0; fileTop = 0;
-    File root = SD_MMC.open("/"); if (!root) return;
-    File f = root.openNextFile();
-    while (f && fileCount < MAX_FILES) {
-        if (!f.isDirectory()) {
-            String n = f.name(); if (n.startsWith("/")) n = n.substring(1);
-            // 加入 .wav 文件显示
-            if (n.endsWith(".jpg") || n.endsWith(".mjpeg") || n.endsWith(".wav")) fileList[fileCount++] = n;
+    File root = SD_MMC.open("/photos");
+    if (root) {
+        File f = root.openNextFile();
+        while (f && fileCount < MAX_FILES) {
+            if (!f.isDirectory() && String(f.name()).endsWith(".jpg")) fileList[fileCount++] = "/photos/" + String(f.name());
+            f = root.openNextFile();
         }
-        f = root.openNextFile();
+        root.close();
     }
-    root.close();
+    root = SD_MMC.open("/Audio");
+    if (root) {
+        File f = root.openNextFile();
+        while (f && fileCount < MAX_FILES) {
+            if (!f.isDirectory() && String(f.name()).endsWith(".wav")) fileList[fileCount++] = "/Audio/" + String(f.name());
+            f = root.openNextFile();
+        }
+        root.close();
+    }
+    root = SD_MMC.open("/video");
+    if (root) {
+        File vDir = root.openNextFile();
+        while (vDir && fileCount < MAX_FILES) {
+            if (vDir.isDirectory()) {
+                String dirName = "/video/" + String(vDir.name());
+                File sub = SD_MMC.open(dirName);
+                if (sub) {
+                    File vf = sub.openNextFile();
+                    while (vf && fileCount < MAX_FILES) {
+                        if (String(vf.name()).endsWith(".mjpeg")) fileList[fileCount++] = dirName + "/" + String(vf.name());
+                        vf = sub.openNextFile();
+                    }
+                    sub.close();
+                }
+            }
+            vDir = root.openNextFile();
+        }
+        root.close();
+    }
 }
+
 void renderFiles() {
     drawHeader("文件管理"); clearBody();
     if (fileCount == 0) { drawItem(0, "无文件", false); } 
@@ -632,13 +721,17 @@ void renderFiles() {
     }
     drawStatusBar(); 
 }
+
 void renderKeyHelp() {
     drawHeader("按键说明"); clearBody();
-    drawItem(0, "菜单内：", false); drawItem(1, "按键1短按: 上移", false); drawItem(2, "按键2短按: 下移", false);
-    drawItem(3, "按键1长按: 确认", false); drawItem(4, "按键2长按: 返回", false);
-    drawItem(5, "预览界面：", false); drawItem(6, "按键1短按: 音视频录制", false); drawItem(7, "按键2短按: 拍照", false);
-    drawItem(8, "长按任意键: 进菜单", false);
+    drawItem(0, "菜单内：按键1上移 按键2下移", false);
+    drawItem(1, "长按: 确认 / 返回", false);
+    drawItem(2, "预览界面：", false);
+    drawItem(3, "按键1短按: 音视频录制开关", false);
+    drawItem(4, "按键2短按: 拍照", false);
+    drawItem(5, "长按任意键: 进菜单", false);
 }
+
 void renderSysInfo() {
     drawHeader("系统信息"); clearBody();
     int row = 0;
@@ -647,20 +740,26 @@ void renderSysInfo() {
     drawItem(row++, "SD卡: " + String(sdReady ? "已挂载" : "未挂载"), false);
     drawItem(row++, "麦克风: " + String(micRecording ? "录音中" : "待机"), false);
 }
+
 void renderAbout() {
     drawHeader("关于"); clearBody();
     drawItem(0, "ECMV 相机", false); drawItem(1, "版本 3.0 (音频版)", false);
 }
+
 void renderVoice() {
     drawHeader("录音笔模式"); clearBody();
+    drawMicIcon(160, 80);
     if (micRecording) {
-        drawItem(0, "正在录音...", false);
-        drawItem(1, "按 [按键1] 停止并保存", true);
+        u8g.setForegroundColor(C_RED);
+        u8g.setCursor(130, 130); u8g.print("录音中...");
+        u8g.setForegroundColor(C_FG);
+        drawItem(8, "按 [按键1] 停止并保存", true);
+        drawItem(9, "按 [按键2] 返回", false);
     } else {
-        drawItem(0, "录音笔待机", false);
-        drawItem(1, "按 [按键1] 开始录音", true);
+        drawItem(8, "按 [按键1] 开始录音", true);
+        drawItem(9, "按 [按键2] 返回", false);
     }
-    drawItem(2, "按 [按键2] 返回", false);
+    drawStatusBar();
 }
 
 // ================= 菜单操作 =================
@@ -671,7 +770,17 @@ void gotoPage(Page p) {
     if (p != PG_PREVIEW) renderPage(); else { lastPreviewMs = 0; drawStatusBar(); } 
 }
 
-void adjustValue(int dir) { /* 保留原有实现，此处省略以节省版面，直接用你原有的 */ }
+void loadSettings() {
+    camRes = prefs.getInt("res", FRAMESIZE_VGA); camQual = prefs.getInt("qual", 12);
+    camBri = prefs.getInt("bri", 0); camCon = prefs.getInt("con", 0);
+    camSat = prefs.getInt("sat", 0); camWb = prefs.getInt("wb", 0);
+}
+
+void saveSettings() {
+    prefs.putInt("res", camRes); prefs.putInt("qual", camQual);
+    prefs.putInt("bri", camBri); prefs.putInt("con", camCon);
+    prefs.putInt("sat", camSat); prefs.putInt("wb", camWb);
+}
 
 void confirmCurrent() {
     if (curPage == PG_ROOT) {
@@ -679,20 +788,57 @@ void confirmCurrent() {
             case 0: gotoPage(PG_PREVIEW); break; 
             case 1: gotoPage(PG_VOICE); break;
             case 2: gotoPage(PG_CAM); break; 
-            // ... (保持原有菜单跳转)
+            case 3: gotoPage(PG_RECORD); break;
+            case 4: gotoPage(PG_FILES); break;
+            case 5: gotoPage(PG_SYSINFO); break;
+            case 6: gotoPage(PG_ABOUT); break;
+            case 7: gotoPage(PG_KEYHELP); break;
         }
-    } else if (curPage == PG_VOICE) {
-        if (menuIdx == 0) { // 占位
-        }
+    } else if (curPage == PG_CAM) {
+        if (menuIdx == 6) { gotoPage(PG_ROOT); return; }
+        switch (menuIdx) {
+            case 0: camRes = constrain(camRes + 1, FRAMESIZE_QVGA, FRAMESIZE_UXGA); break;
+            case 1: camQual = constrain(camQual + 1, 10, 63); break;
+            case 2: camBri = constrain(camBri + 1, -2, 2); break;
+            case 3: camCon = constrain(camCon + 1, -2, 2); break;
+            case 4: camSat = constrain(camSat + 1, -2, 2); break;
+            case 5: camWb = constrain(camWb + 1, 0, 4); break;
+        } applyCameraSettings(); saveSettings(); renderCam();
     } else if (curPage == PG_RECORD) {
         if (menuIdx == 0) { saveSnapshot(); renderRecord(); return; }
         if (menuIdx == 1) { if (recording) stopRecording(); else startRecording(); renderRecord(); return; }
-        if (menuIdx == 3) { gotoPage(PG_ROOT); return; }
+        if (menuIdx == 2) { recMode = 1 - recMode; renderRecord(); return; }
+        if (menuIdx == 3) { recSegSec = (recSegSec >= 60) ? 10 : recSegSec + 10; renderRecord(); return; }
+        if (menuIdx == 4) { gotoPage(PG_ROOT); return; }
+    } else if (curPage == PG_FILES) {
+        if (fileCount == 0) return;
+        String path = fileList[fileIdx];
+        String low = path; low.toLowerCase();
+        if (low.endsWith(".jpg")) {
+            File f = SD_MMC.open(path, "r");
+            if (f) {
+                size_t sz = f.size(); uint8_t *buf = (uint8_t*)ps_malloc(sz);
+                if (buf) {
+                    f.read(buf, sz); f.close();
+                    uint8_t scale = 1;
+                    while (scale < 8 && (640 / scale > 320 || 480 / scale > STATUS_BAR_Y)) scale *= 2;
+                    tft.fillRect(0, 0, 320, STATUS_BAR_Y, C_BG);
+                    TJpgDec.setJpgScale(scale); g_ox = 0; g_oy = 0;
+                    TJpgDec.drawJpg(0, 0, buf, sz); free(buf); delay(1500);
+                    tft.fillRect(0, 0, 320, STATUS_BAR_Y, C_BG); 
+                }
+            }
+        } else { showGlobalToast("格式不支持", 1500); }
+        renderFiles();
+    } else {
+        gotoPage(PG_ROOT);
     }
 }
 
 void backAction() {
-    if (curPage == PG_FILES && fileCount > 0) { confirmDelete = true; drawDeleteConfirm(); return; }
+    if (curPage == PG_FILES && fileCount > 0) { 
+        confirmDelete = true; drawDeleteConfirm(); return; 
+    }
     if (curPage == PG_PREVIEW) return;
     if (curPage == PG_ROOT) { gotoPage(PG_PREVIEW); return; }
     gotoPage(PG_ROOT);
@@ -704,7 +850,7 @@ void onButtonClick(int btn) {
         confirmDelete = false;
         if (btn == 0) { 
             if (fileCount > 0) {
-                String path = "/" + fileList[fileIdx];
+                String path = fileList[fileIdx];
                 if (SD_MMC.exists(path)) { SD_MMC.remove(path); showGlobalToast("已删除"); scanFiles(); }
             }
         } else { showGlobalToast("已取消"); }
@@ -712,11 +858,10 @@ void onButtonClick(int btn) {
     }
 
     if (curPage == PG_VOICE) {
-        if (btn == 0) { // 录音笔 开始/停止
-            if (micRecording) stopVoiceRecord();
-            else startVoiceRecord();
+        if (btn == 0) {
+            if (micRecording) stopVoiceRecord(); else startVoiceRecord();
             renderVoice();
-        } else if (btn == 1) { // 返回
+        } else if (btn == 1) {
             if (micRecording) stopVoiceRecord();
             gotoPage(PG_ROOT);
         }
@@ -726,15 +871,13 @@ void onButtonClick(int btn) {
     if (curPage == PG_PREVIEW) {
         if (btn == 0) {
             if (recording) { stopRecording(); showGlobalToast("按键1: 停止录像"); }
-            else { startRecording(); showGlobalToast("按键1: 录制音视频"); }
+            else { startRecording(); showGlobalToast("按键1: 录制"); }
         } else if (btn == 1) {
             saveSnapshot();
-            showGlobalToast("按键2: 拍照完成");
         }
         return;
     }
     
-    // 菜单上下移动
     if (btn == 0) {
         showGlobalToast("按键1: 上移");
         if (menuIdx > 0) menuIdx--;
@@ -742,8 +885,14 @@ void onButtonClick(int btn) {
         renderPage();
     } else {
         showGlobalToast("按键2: 下移");
-        int maxIdx = 9; // 简化逻辑
-        if (menuIdx < maxIdx) menuIdx++;
+        int maxIdx = 9; 
+        if (curPage == PG_ROOT) maxIdx = 7;
+        else if (curPage == PG_CAM) maxIdx = 6;
+        else if (curPage == PG_RECORD) maxIdx = 4;
+        else if (curPage == PG_FILES) maxIdx = fileCount - 1;
+        
+        if (curPage == PG_FILES) { if (fileIdx < fileCount - 1) fileIdx++; }
+        else { if (menuIdx < maxIdx) menuIdx++; }
         renderPage();
     }
 }
@@ -788,12 +937,12 @@ void loop() {
     scanButton(b2, 1);
     
     if (curPage == PG_PREVIEW) {
-        processRecording(); // 视频写卡队列
-        processMicRecord(); // 音频写卡 (如果正在录像)
+        processRecording(); 
+        processMicRecord(); 
         renderPreview();    
     } else if (curPage == PG_VOICE) {
-        processMicRecord(); // 录音笔音频写入
-        if (micRecording && millis() - lastBarUpdate > 500) { // 录音笔时每秒刷新状态栏
+        processMicRecord(); 
+        if (micRecording && millis() - lastBarUpdate > 500) { 
             lastBarUpdate = millis();
             drawStatusBar();
         }
