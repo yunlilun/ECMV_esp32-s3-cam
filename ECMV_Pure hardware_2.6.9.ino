@@ -39,7 +39,7 @@
 // ================= 颜色 =================
 #define C_BG      0x0000
 #define C_FG      0xFFFF
-#define C_SEL     0x001F   // 蓝底
+#define C_SEL     0x001F
 #define C_ACCENT  0x07FF
 #define C_RED     0xF800
 #define C_GREEN   0x07E0
@@ -227,7 +227,7 @@ enum Page {
     PG_MAX
 };
 
-Page curPage = PG_ROOT; // 开机默认进主菜单
+Page curPage = PG_ROOT; // 开机进主菜单
 int menuIdx = 0;
 int menuTop = 0;
 uint32_t lastPreviewMs = 0;
@@ -251,13 +251,12 @@ void drawGlobalToast() {
     
     u8g.setFont(u8g2_font_wqy12_t_gb2312);
     int w = u8g.getUTF8Width(globalToastMsg.c_str());
-    if (w <= 0) w = 100; // 兜底保护
+    if (w <= 0) w = 100;
     
-    // 右上角绘制，稍微加大加宽背景防止文字溢出
     int x = 320 - w - 12;
     if (x < 0) x = 0;
     
-    // 绘制白底，高度加大到 22，确保文字完全在底色内
+    // 增加白底面积，防止文字出界
     tft.fillRect(x - 6, 2, w + 12, 22, 0xFFFF); 
     
     u8g.setForegroundColor(0x0000); // 黑字
@@ -387,21 +386,17 @@ bool applyCameraSettings() {
     return true;
 }
 
-// ================= SD (含兼容性重试) =================
+// ================= SD =================
 bool initSD() {
     if (!SD_MMC.setPins(SD_CLK_PIN, SD_CMD_PIN, SD_D0_PIN)) {
         Serial.println("SD_MMC.setPins failed");
         return false;
     }
     
-    // 对于老卡（Class 6），尝试 10MHz 频率挂载
-    if (!SD_MMC.begin("/sdcard", true, false, 10000)) {
-        Serial.println("SD Mount Failed with 10MHz. Retrying with default...");
-        // 如果 10MHz 失败，再尝试默认频率
-        if (!SD_MMC.begin("/sdcard", true)) {
-            Serial.println("SD Mount Failed completely.");
-            return false;
-        }
+    // 尝试默认挂载
+    if (!SD_MMC.begin("/sdcard", true)) {
+        Serial.println("SD Mount Failed.");
+        return false;
     }
     
     if (SD_MMC.cardType() == CARD_NONE) { 
@@ -431,13 +426,19 @@ bool saveSnapshot() {
     if (!fb) { showGlobalToast("拍照失败: 取帧异常"); return false; }
     String path = genPath("snap", "jpg");
     if (path.length() == 0) { esp_camera_fb_return(fb); showGlobalToast("拍照失败: 文件名错误"); return false; }
+    
     File f = SD_MMC.open(path, "w");
     if (!f) { esp_camera_fb_return(fb); showGlobalToast("拍照失败: 无法创建文件"); return false; }
+    
     size_t w = f.write(fb->buf, fb->len);
-    f.close();
+    f.flush();
+    f.close(); // 确保落盘
     esp_camera_fb_return(fb);
+    
     if (w != fb->len) { SD_MMC.remove(path); showGlobalToast("拍照失败: 写入不完整"); return false; }
-    showGlobalToast("拍照成功");
+    
+    // 提示加长到 3000ms，防止用户过早断电
+    showGlobalToast("保存成功, 可安全断电", 3000);
     return true;
 }
 
@@ -446,8 +447,10 @@ void startRecording() {
     if (recording) return;
     String path = genPath("rec", "mjpeg");
     if (path.length() == 0) { showGlobalToast("录像失败: 文件名错误"); return; }
+    
     recFile = SD_MMC.open(path, "w");
     if (!recFile) { showGlobalToast("录像失败: 无法创建文件"); return; }
+    
     recording = true;
     recFrames = 0;
     recStartMs = millis();
@@ -457,7 +460,11 @@ void startRecording() {
 void stopRecording() {
     if (!recording) return;
     recording = false;
-    if (recFile) recFile.close();
+    if (recFile) {
+        recFile.flush();
+        recFile.close(); // 确保落盘
+    }
+    showGlobalToast("录像已保存, 可断电", 3000);
 }
 
 void processRecording() {
@@ -472,7 +479,7 @@ void processRecording() {
         if (w != fb->len) {
             esp_camera_fb_return(fb);
             stopRecording();
-            showGlobalToast("录像中断: SD写入失败");
+            showGlobalToast("录像中断: SD写入失败", 3000);
             return;
         }
         recFrames++;
@@ -480,7 +487,6 @@ void processRecording() {
     esp_camera_fb_return(fb);
     if (recSegSec > 0 && (millis() - recStartMs) >= (uint32_t)recSegSec * 1000UL) {
         stopRecording();
-        showGlobalToast("分段录像已保存");
     }
 }
 
@@ -526,9 +532,9 @@ void renderPreview() {
     // 左上角显示录像红点与计时
     if (recording) {
         if ((millis() / 500) % 2 == 0) {
-            tft.fillRect(6, 8, 8, 8, 0xF800); 
+            tft.fillRect(6, 8, 8, 8, 0xF800); // 闪烁红点
         } else {
-            tft.fillRect(6, 8, 8, 8, 0x0000); // 这里最好是用该点的背景色，但视频流太复杂，黑块遮挡面积很小可以忽略，或干脆不遮挡让红点只亮不灭也可以
+            tft.fillRect(6, 8, 8, 8, 0x0000); 
         }
         u8g.setForegroundColor(0xFFFF); 
         u8g.setBackgroundColor(0xF800);
