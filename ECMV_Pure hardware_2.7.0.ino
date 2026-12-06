@@ -232,7 +232,7 @@ void renderFiles();
 void drawStatusBar();
 void scanFiles();
 void gotoPage(Page p);
-void showGlobalToast(const String &msg, uint32_t ms = 2000);
+void showGlobalToast(const String &msg, uint32_t ms);
 
 // ================= 提示与状态栏 =================
 void showGlobalToast(const String &msg, uint32_t ms = 2000) {
