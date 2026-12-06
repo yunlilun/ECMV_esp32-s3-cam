@@ -200,7 +200,7 @@ bool camDcw = true, camBpc = false, camWpc = true, camRawGma = true, camLenc = t
 // TFT 参数
 uint8_t tftRot = 1;
 bool tftFill = true;
-uint16_t tftInterval = 250; // 降低刷新间隔，让视频和提示更流畅
+uint16_t tftInterval = 250;
 
 // 录像/拍照
 bool recording = false;
@@ -251,16 +251,16 @@ void drawGlobalToast() {
     
     u8g.setFont(u8g2_font_wqy12_t_gb2312);
     int w = u8g.getUTF8Width(globalToastMsg.c_str());
-    if (w <= 0) return;
+    if (w <= 0) w = 100; // 兜底保护
     
-    // 右上角绘制
-    int x = 320 - w - 10;
+    // 右上角绘制，稍微加大加宽背景防止文字溢出
+    int x = 320 - w - 12;
     if (x < 0) x = 0;
     
-    // 白底
-    tft.fillRect(x - 4, 4, w + 8, 18, 0xFFFF); 
-    // 黑字
-    u8g.setForegroundColor(0x0000);
+    // 绘制白底，高度加大到 22，确保文字完全在底色内
+    tft.fillRect(x - 6, 2, w + 12, 22, 0xFFFF); 
+    
+    u8g.setForegroundColor(0x0000); // 黑字
     u8g.setBackgroundColor(0xFFFF);
     u8g.setCursor(x, 17);
     u8g.print(globalToastMsg.c_str());
@@ -280,7 +280,7 @@ struct Button b1 = {BUTTON1_GPIO, HIGH, HIGH, 0, 0, false};
 struct Button b2 = {BUTTON2_GPIO, HIGH, HIGH, 0, 0, false};
 
 #define DEBOUNCE_MS 20
-#define LONG_PRESS_MS 600 // 600ms 长按触发
+#define LONG_PRESS_MS 600 
 
 void onButtonClick(int btn);
 void onButtonLong(int btn);
@@ -294,16 +294,13 @@ void scanButton(struct Button &b, int id) {
     bool ns = raw;
     if (ns != b.stable) {
         b.stable = ns;
-        if (!b.stable) { // 按下 (LOW)
+        if (!b.stable) { 
             b.pressStart = now;
             b.longFired = false;
-        } else { // 释放 (HIGH)
-            if (!b.longFired) {
-                onButtonClick(id); // 立刻触发单击
-            }
+        } else { 
+            if (!b.longFired) onButtonClick(id); 
         }
     }
-    // 长按检测
     if (!b.stable && !b.longFired && (now - b.pressStart) >= LONG_PRESS_MS) {
         b.longFired = true;
         onButtonLong(id);
@@ -390,11 +387,30 @@ bool applyCameraSettings() {
     return true;
 }
 
-// ================= SD =================
+// ================= SD (含兼容性重试) =================
 bool initSD() {
-    if (!SD_MMC.setPins(SD_CLK_PIN, SD_CMD_PIN, SD_D0_PIN)) return false;
-    if (!SD_MMC.begin("/sdcard", true)) return false;
-    if (SD_MMC.cardType() == CARD_NONE) { SD_MMC.end(); return false; }
+    if (!SD_MMC.setPins(SD_CLK_PIN, SD_CMD_PIN, SD_D0_PIN)) {
+        Serial.println("SD_MMC.setPins failed");
+        return false;
+    }
+    
+    // 对于老卡（Class 6），尝试 10MHz 频率挂载
+    if (!SD_MMC.begin("/sdcard", true, false, 10000)) {
+        Serial.println("SD Mount Failed with 10MHz. Retrying with default...");
+        // 如果 10MHz 失败，再尝试默认频率
+        if (!SD_MMC.begin("/sdcard", true)) {
+            Serial.println("SD Mount Failed completely.");
+            return false;
+        }
+    }
+    
+    if (SD_MMC.cardType() == CARD_NONE) { 
+        SD_MMC.end(); 
+        Serial.println("No SD card attached");
+        return false; 
+    }
+    
+    Serial.printf("SD Card Mounted. Size: %llu MB\n", SD_MMC.cardSize() / (1024 * 1024));
     return true;
 }
 
@@ -464,7 +480,7 @@ void processRecording() {
     esp_camera_fb_return(fb);
     if (recSegSec > 0 && (millis() - recStartMs) >= (uint32_t)recSegSec * 1000UL) {
         stopRecording();
-        showGlobalToast("分段录像已自动保存");
+        showGlobalToast("分段录像已保存");
     }
 }
 
@@ -479,7 +495,7 @@ void renderPreview() {
 
     static uint16_t lastW = 0, lastH = 0;
     if (fb->width != lastW || fb->height != lastH) {
-        tft.fillScreen(C_BG); // 分辨率变更时清屏防黑块
+        tft.fillScreen(C_BG);
         lastW = fb->width;
         lastH = fb->height;
     }
@@ -510,7 +526,9 @@ void renderPreview() {
     // 左上角显示录像红点与计时
     if (recording) {
         if ((millis() / 500) % 2 == 0) {
-            tft.fillRect(6, 8, 8, 8, 0xF800); // 闪烁红点
+            tft.fillRect(6, 8, 8, 8, 0xF800); 
+        } else {
+            tft.fillRect(6, 8, 8, 8, 0x0000); // 这里最好是用该点的背景色，但视频流太复杂，黑块遮挡面积很小可以忽略，或干脆不遮挡让红点只亮不灭也可以
         }
         u8g.setForegroundColor(0xFFFF); 
         u8g.setBackgroundColor(0xF800);
@@ -521,7 +539,7 @@ void renderPreview() {
         u8g.print(buf);
     }
 
-    // 右上角全局提示
+    // 最后画右上角提示，保证在最上层
     drawGlobalToast();
 }
 
@@ -929,8 +947,7 @@ void onButtonClick(int btn) {
 
 void onButtonLong(int btn) {
     if (curPage == PG_PREVIEW) {
-        if (btn == 0) { showGlobalToast("进入菜单"); gotoPage(PG_ROOT); }
-        else if (btn == 1) { showGlobalToast("进入菜单"); gotoPage(PG_ROOT); }
+        if (btn == 0 || btn == 1) { showGlobalToast("进入菜单"); gotoPage(PG_ROOT); }
         return;
     }
     if (btn == 0) { showGlobalToast("长按：确认"); confirmCurrent(); }
