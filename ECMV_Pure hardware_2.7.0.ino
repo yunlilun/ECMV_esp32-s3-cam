@@ -5,6 +5,9 @@
 #include <Adafruit_GFX.h>
 #include <TJpg_Decoder.h>
 #include <U8g2_for_Adafruit_GFX.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/queue.h>
+#include <freertos/task.h>
 
 // ================= 引脚 =================
 #define PWDN_GPIO_NUM  -1
@@ -52,11 +55,7 @@
 class St7789Panel : public Adafruit_GFX {
 public:
     St7789Panel() : Adafruit_GFX(240, 320) {}
-
-    void setColorCorrection(bool enabled) {
-        colorCorrection = enabled;
-        setRotation(panelRotation);
-    }
+    void setColorCorrection(bool enabled) { colorCorrection = enabled; setRotation(panelRotation); }
     bool begin() {
         pinMode(TFT_CS_GPIO, OUTPUT); pinMode(TFT_DC_GPIO, OUTPUT); pinMode(TFT_RST_GPIO, OUTPUT);
         digitalWrite(TFT_CS_GPIO, HIGH); digitalWrite(TFT_DC_GPIO, HIGH);
@@ -153,7 +152,7 @@ bool confirmDelete = false;
 
 String globalToastMsg = "";
 uint32_t globalToastUntil = 0;
-bool statusBarUpdateNeeded = true; // 状态栏独立刷新标志
+bool statusBarUpdateNeeded = true; 
 uint32_t lastBarUpdate = 0;
 
 int camRes = FRAMESIZE_VGA;
@@ -168,7 +167,7 @@ bool camDcw = true, camBpc = false, camWpc = true, camRawGma = true, camLenc = t
 
 uint8_t tftRot = 1;
 bool tftFill = true;
-uint16_t tftInterval = 250;
+uint16_t tftInterval = 333; // 降低帧率(3FPS)，给按键留出足够的响应时间
 
 bool recording = false;
 File recFile;
@@ -192,6 +191,25 @@ int fileCount = 0;
 int fileIdx = 0;
 int fileTop = 0;
 
+// ================= 多核异步写卡（核心 0 专属） =================
+QueueHandle_t recQueue;
+struct CamFrame { camera_fb_t *fb; };
+volatile bool recWriteError = false;
+
+void RecordTask(void *pvParameters) {
+    while (true) {
+        CamFrame frame;
+        if (xQueueReceive(recQueue, &frame, portMAX_DELAY)) {
+            if (recording && recFile) {
+                size_t w = recFile.write(frame.fb->buf, frame.fb->len);
+                if (w != frame.fb->len) recWriteError = true;
+                else recFrames++;
+            }
+            esp_camera_fb_return(frame.fb);
+        }
+    }
+}
+
 // ================= 前置声明 =================
 void renderPage();
 void renderFiles();
@@ -204,7 +222,8 @@ void showGlobalToast(const String &msg, uint32_t ms);
 void showGlobalToast(const String &msg, uint32_t ms = 2000) {
     globalToastMsg = msg;
     globalToastUntil = millis() + ms;
-    statusBarUpdateNeeded = true; 
+    // 核心优化：按键触发后，立刻强行刷新状态栏，绝不等下一轮大循环！
+    drawStatusBar(); 
 }
 
 void drawStatusBar() {
@@ -216,8 +235,6 @@ void drawStatusBar() {
     if (recording) {
         if ((millis() / 500) % 2 == 0) {
             tft.fillRect(6, STATUS_BAR_Y + 8, 8, 8, 0xF800); 
-        } else {
-            tft.fillRect(6, STATUS_BAR_Y + 8, 8, 8, 0x0000); 
         }
         u8g.setCursor(20, STATUS_BAR_Y + 17);
         uint32_t sec = (millis() - recStartMs) / 1000;
@@ -281,21 +298,7 @@ void scanButton(struct Button &b, int id) {
     }
 }
 
-// ================= 工具函数 =================
-String fmtRes(int v) {
-    switch (v) {
-        case FRAMESIZE_QVGA: return "QVGA 320x240"; case FRAMESIZE_CIF:  return "CIF 400x296";
-        case FRAMESIZE_HVGA: return "HVGA 480x320"; case FRAMESIZE_VGA:  return "VGA 640x480";
-        case FRAMESIZE_SVGA: return "SVGA 800x600"; case FRAMESIZE_XGA:  return "XGA 1024x768";
-        case FRAMESIZE_HD:   return "HD 1280x720"; case FRAMESIZE_SXGA: return "SXGA 1280x1024";
-        case FRAMESIZE_UXGA: return "UXGA 1600x1200"; default: return String(v);
-    }
-}
-String fmtWb(int v) { const char* n[] = {"自动","晴天","阴天","办公室","室内"}; return (v>=0&&v<=4)?n[v]:String(v); }
-String fmtEffect(int v) { const char* n[] = {"无","负片","灰度","红色偏色","绿色偏色","蓝色偏色","复古"}; return (v>=0&&v<=6)?n[v]:String(v); }
-String fmtGainCeil(int v) { const char* n[] = {"2x","4x","8x","16x","32x","64x","128x"}; return (v>=0&&v<=6)?n[v]:String(v); }
-
-// ================= 摄像头 =================
+// ================= 摄像头 & SD =================
 bool applyCameraSettings();
 bool initCamera() {
     camera_config_t c = {};
@@ -345,7 +348,6 @@ bool applyCameraSettings() {
     return true;
 }
 
-// ================= SD =================
 bool initSD() {
     if (!SD_MMC.setPins(SD_CLK_PIN, SD_CMD_PIN, SD_D0_PIN)) return false;
     if (!SD_MMC.begin("/sdcard", true)) return false;
@@ -373,7 +375,7 @@ bool saveSnapshot() {
     File f = SD_MMC.open(path, "w");
     if (!f) { esp_camera_fb_return(fb); showGlobalToast("拍照失败: 创建失败"); return false; }
     
-    showGlobalToast("正在保存照片..."); // 立即提示
+    showGlobalToast("正在保存照片..."); // 立即反馈
     
     size_t w = f.write(fb->buf, fb->len);
     f.flush(); f.close(); esp_camera_fb_return(fb);
@@ -391,18 +393,26 @@ void startRecording() {
     recFile = SD_MMC.open(path, "w");
     if (!recFile) { showGlobalToast("录像失败: 创建失败"); return; }
     recording = true; recFrames = 0; recStartMs = millis(); lastRecFrameMs = 0;
+    recWriteError = false;
     showGlobalToast("开始录像");
 }
 
 void stopRecording() {
     if (!recording) return;
     
+    recording = false; // 主线程立即停止标志，UI 立即改变
     showGlobalToast("正在保存录像...");
-    drawStatusBar(); // 强制先刷新UI，让用户看到
     
-    recording = false;
+    // 清理队列中还没处理的帧，防止内存泄漏
+    CamFrame frame;
+    while (xQueueReceive(recQueue, &frame, 0) == pdTRUE) {
+        esp_camera_fb_return(frame.fb);
+    }
+    
     if (recFile) { recFile.flush(); recFile.close(); }
-    showGlobalToast("录像已保存可断电", 3000); 
+    
+    if (recWriteError) showGlobalToast("录像中断: 写入错误", 3000);
+    else showGlobalToast("录像已保存可断电", 3000); 
 }
 
 void processRecording() {
@@ -410,22 +420,18 @@ void processRecording() {
     uint32_t now = millis();
     if ((uint32_t)(now - lastRecFrameMs) < 150) return;
     lastRecFrameMs = now;
+    
     camera_fb_t *fb = esp_camera_fb_get();
     if (!fb) return;
-    if (recFile) {
-        size_t w = recFile.write(fb->buf, fb->len);
-        if (w != fb->len) {
-            esp_camera_fb_return(fb);
-            stopRecording();
-            showGlobalToast("录像中断: 写入失败", 3000);
-            return;
-        }
-        recFrames++;
+    
+    // 核心优化：只把指针扔进队列，立刻返回！写卡在 Core 0 自动执行
+    CamFrame frame = {fb};
+    if (xQueueSend(recQueue, &frame, 0) != pdTRUE) {
+        esp_camera_fb_return(fb); // 队列满则丢弃当前帧
     }
-    esp_camera_fb_return(fb);
 }
 
-// ================= 预览绘制 (不含状态栏) =================
+// ================= 预览绘制 =================
 void renderPreview() {
     uint32_t now = millis();
     if ((uint32_t)(now - lastPreviewMs) < tftInterval) return;
@@ -510,17 +516,17 @@ void renderRoot() {
     for (int i = 0; i < 10; i++) drawItem(i, items[i], i == menuIdx);
 }
 void renderCam() {
-    String v[] = { "分辨率: " + fmtRes(camRes), "JPEG画质: " + String(camQual), "亮度: " + String(camBri), "对比度: " + String(camCon), "饱和度: " + String(camSat), "白平衡: " + fmtWb(camWb), "返回" };
+    String v[] = { "分辨率: " + String(camRes), "JPEG画质: " + String(camQual), "亮度: " + String(camBri), "对比度: " + String(camCon), "饱和度: " + String(camSat), "白平衡: " + String(camWb), "返回" };
     drawHeader("摄像头设置"); clearBody();
     for (int i = 0; i < 7; i++) drawItem(i, v[i], i == menuIdx);
 }
 void renderExposure() {
-    String v[] = { "自动白平衡: " + String(camAwb ? "开" : "关"), "AWB增益: " + String(camAwbGain ? "开" : "关"), "自动曝光: " + String(camAec ? "开" : "关"), "AE微调: " + String(camAeLevel), "曝光值: " + String(camAecValue), "自动增益: " + String(camAgc ? "开" : "关"), "手动增益: " + String(camAgcGain), "增益上限: " + fmtGainCeil(camGainCeil), "返回" };
+    String v[] = { "自动白平衡: " + String(camAwb ? "开" : "关"), "AWB增益: " + String(camAwbGain ? "开" : "关"), "自动曝光: " + String(camAec ? "开" : "关"), "AE微调: " + String(camAeLevel), "曝光值: " + String(camAecValue), "自动增益: " + String(camAgc ? "开" : "关"), "手动增益: " + String(camAgcGain), "增益上限: " + String(camGainCeil), "返回" };
     drawHeader("曝光与增益"); clearBody();
     for (int i = 0; i < 9; i++) drawItem(i, v[i], i == menuIdx);
 }
 void renderImage() {
-    String v[] = { "水平镜像: " + String(camHmirror ? "开" : "关"), "垂直翻转: " + String(camVflip ? "开" : "关"), "DCW: " + String(camDcw ? "开" : "关"), "BPC: " + String(camBpc ? "开" : "关"), "WPC: " + String(camWpc ? "开" : "关"), "Gamma: " + String(camRawGma ? "开" : "关"), "镜头校正: " + String(camLenc ? "开" : "关"), "测试色条: " + String(camColorbar ? "开" : "关"), "锐度: " + String(camSharp), "降噪: " + String(camDenoise), "特效: " + fmtEffect(camEffect), "返回" };
+    String v[] = { "水平镜像: " + String(camHmirror ? "开" : "关"), "垂直翻转: " + String(camVflip ? "开" : "关"), "DCW: " + String(camDcw ? "开" : "关"), "BPC: " + String(camBpc ? "开" : "关"), "WPC: " + String(camWpc ? "开" : "关"), "Gamma: " + String(camRawGma ? "开" : "关"), "镜头校正: " + String(camLenc ? "开" : "关"), "测试色条: " + String(camColorbar ? "开" : "关"), "锐度: " + String(camSharp), "降噪: " + String(camDenoise), "特效: " + String(camEffect), "返回" };
     drawHeader("图像校正"); clearBody();
     for (int i = 0; i < 12; i++) drawItem(i, v[i], i == menuIdx);
 }
@@ -578,7 +584,7 @@ void renderSysInfo() {
 }
 void renderAbout() {
     drawHeader("关于"); clearBody();
-    drawItem(0, "ECMV 相机", false); drawItem(1, "固件版本 2.2", false);
+    drawItem(0, "ECMV 相机", false); drawItem(1, "固件版本 2.5 (双核版)", false);
 }
 
 // ================= 菜单操作 =================
@@ -622,7 +628,7 @@ void adjustValue(int dir) {
             case 0: tftRot = (tftRot + dir + 4) % 4; tft.setRotation(tftRot); break;
             case 1: tftFill = !tftFill; break;
             case 2: {
-                uint16_t vals[] = {250, 500, 750, 1000, 1500}; int cur = 1;
+                uint16_t vals[] = {250, 333, 500, 750, 1000}; int cur = 1;
                 for (int i = 0; i < 5; i++) if (vals[i] == tftInterval) cur = i;
                 cur = constrain(cur + dir, 0, 4); tftInterval = vals[cur]; break;
             }
@@ -637,7 +643,6 @@ void saveSettings() {
     prefs.putInt("bri", camBri); prefs.putInt("con", camCon);
     prefs.putInt("sat", camSat); prefs.putInt("wb", camWb);
 }
-
 void loadSettings() {
     camRes = prefs.getInt("res", FRAMESIZE_VGA); camQual = prefs.getInt("qual", 12);
     camBri = prefs.getInt("bri", 0); camCon = prefs.getInt("con", 0);
@@ -760,6 +765,10 @@ void setup() {
     Serial.begin(115200);
     prefs.begin("ecmv", false); loadSettings();
 
+    // 初始化双核队列和后台写卡任务 (绑定到 Core 0)
+    recQueue = xQueueCreate(3, sizeof(CamFrame)); // 队列缓存 3 帧
+    xTaskCreatePinnedToCore(RecordTask, "RecordTask", 8192, NULL, 1, NULL, 0);
+
     if (!tft.begin()) { Serial.println("TFT init failed"); }
     tft.setColorCorrection(true); tft.setRotation(tftRot); tft.fillScreen(C_BG);
 
@@ -779,27 +788,28 @@ void setup() {
 }
 
 void loop() {
-    // 1. 高频按键扫描
-    scanButton(b1, 0); scanButton(b2, 1);
+    // 1. 核心 1 的高频轮询，确保按键绝不丢失
+    scanButton(b1, 0); 
+    scanButton(b2, 1);
     
-    // 2. 后台任务（预览和录像，可能阻塞，但在两次任务间会释放CPU）
+    // 2. 主线程的业务逻辑
     if (curPage == PG_PREVIEW) {
-        processRecording();
-        renderPreview();
+        processRecording(); // 仅仅把帧推给核心0，耗时几乎为0
+        renderPreview();    // 图像刷屏
     } else if (curPage == PG_SYSINFO) {
         if (millis() - lastInfoMs > 1000) { lastInfoMs = millis(); renderSysInfo(); }
     }
 
-    // 3. 独立刷新底部状态栏
+    // 3. 状态栏独立刷新逻辑
     if (statusBarUpdateNeeded || (recording && millis() - lastBarUpdate > 1000)) {
         if (millis() > globalToastUntil && globalToastMsg != "") {
-            globalToastMsg = ""; // 超时清除提示
+            globalToastMsg = ""; // 超时清除
         }
         drawStatusBar();
         statusBarUpdateNeeded = false;
         lastBarUpdate = millis();
     }
 
-    // 4. 允许其它任务运行
-    delay(2); 
+    // 4. 交出控制权，让后台任务喘口气
+    vTaskDelay(1); 
 }
