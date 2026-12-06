@@ -40,7 +40,7 @@
 #define SD_CMD_PIN 38
 #define SD_D0_PIN  40
 
-// ================= 麦克风引脚 (请确认你的板子定义) =================
+// ================= 麦克风引脚 =================
 #define I2S_MIC_SCK  41
 #define I2S_MIC_WS   42
 #define I2S_MIC_SD   2
@@ -222,6 +222,24 @@ void RecordTask(void *pvParameters) {
     }
 }
 
+// ================= 独立音频任务 (跑在核心 0) =================
+void AudioTask(void *pvParameters) {
+    while (true) {
+        if (micRecording && micFile) {
+            size_t bytes_read = 0;
+            static uint8_t buffer[1024];
+            // 非阻塞读取 (超时为10ms，不会卡死CPU)
+            i2s_read(I2S_NUM_0, buffer, sizeof(buffer), &bytes_read, 10 / portTICK_PERIOD_MS);
+            if (bytes_read > 0) {
+                micFile.write(buffer, bytes_read);
+                audioDataSize += bytes_read;
+            }
+        } else {
+            vTaskDelay(10 / portTICK_PERIOD_MS); // 没在录音时休眠
+        }
+    }
+}
+
 // ================= 目录与文件系统 =================
 void ensureDirs() {
     if (!SD_MMC.exists("/photos")) SD_MMC.mkdir("/photos");
@@ -321,8 +339,8 @@ void writeWavHeader(File &file, uint32_t dataSize) {
     file.write(header, 44);
 }
 
-// 启动 I2S 驱动 (仅在真正录音时调用，防止发热)
-void startI2S() {
+// 仅在 setup 初始化一次，永不卸载，防止死锁
+void initMic() {
     i2s_config_t i2s_config = {
         .mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_RX),
         .sample_rate = 16000,
@@ -342,11 +360,7 @@ void startI2S() {
         .data_in_num = I2S_MIC_SD
     };
     i2s_set_pin(I2S_NUM_0, &pin_config);
-}
-
-// 彻底停止 I2S 驱动，释放 CPU 资源和 DMA
-void stopI2S() {
-    i2s_driver_uninstall(I2S_NUM_0);
+    i2s_start(I2S_NUM_0); // 开启 I2S
 }
 
 void startMicRecord(String path) {
@@ -354,30 +368,13 @@ void startMicRecord(String path) {
     if (!micFile) return;
     audioDataSize = 0;
     writeWavHeader(micFile, 0);
-    startI2S(); // 按需启动
     micRecording = true;
-}
-
-void processMicRecord() {
-    if (!micRecording || !micFile) return;
-    size_t bytes_read = 0;
-    static uint8_t buffer[1024];
-    // 非阻塞读取
-    i2s_read(I2S_NUM_0, buffer, sizeof(buffer), &bytes_read, 0);
-    if (bytes_read > 0) {
-        micFile.write(buffer, bytes_read);
-        audioDataSize += bytes_read;
-    }
 }
 
 void stopMicRecord() {
     if (!micRecording) return;
     micRecording = false;
-    
-    // 清空残留 I2S 缓存
-    size_t bytes_read = 0;
-    static uint8_t buffer[1024];
-    while (i2s_read(I2S_NUM_0, buffer, sizeof(buffer), &bytes_read, 0) == ESP_OK && bytes_read > 0) {}
+    vTaskDelay(100 / portTICK_PERIOD_MS); // 等待后台 AudioTask 把最后的数据写完
     
     if (micFile) {
         micFile.seek(0);
@@ -385,8 +382,6 @@ void stopMicRecord() {
         micFile.flush();
         micFile.close();
     }
-    stopI2S(); // 彻底卸载，不再占用 CPU
-    vTaskDelay(100 / portTICK_PERIOD_MS); // 给系统 100ms 喘息时间来安全释放硬件句柄，防止死机
 }
 
 // ================= 状态栏与提示 =================
@@ -758,15 +753,13 @@ void renderSysInfo() {
 
 void renderAbout() {
     drawHeader("关于"); clearBody();
-    drawItem(0, "ECMV 相机", false); drawItem(1, "版本 3.2 (低功耗版)", false);
+    drawItem(0, "ECMV 相机", false); drawItem(1, "版本 3.3 (超低功耗双核稳定版)", false);
 }
 
 void renderVoice() {
     drawHeader("录音笔模式"); 
     clearBody();
-    
     drawMicIcon(160, 60);
-    
     if (micRecording) {
         u8g.setForegroundColor(C_RED);
         u8g.setFont(u8g2_font_wqy12_t_gb2312);
@@ -885,7 +878,6 @@ void onButtonClick(int btn) {
         renderFiles(); return;
     }
 
-    // ======== 录音笔专属按键逻辑 ========
     if (curPage == PG_VOICE) {
         if (btn == 0) { // 按键1
             if (micRecording) stopVoiceRecord(); 
@@ -893,12 +885,10 @@ void onButtonClick(int btn) {
             renderVoice();
         } else if (btn == 1) { // 按键2
             if (micRecording) stopVoiceRecord();
-            // stopVoiceRecord 内部已经包含 vTaskDelay 用于安全释放，这里直接跳转是安全的
             gotoPage(PG_ROOT);
         }
-        return; // 处理完录音笔逻辑直接返回，防止穿透
+        return; 
     }
-    // ====================================
 
     if (curPage == PG_PREVIEW) {
         if (btn == 0) {
@@ -930,14 +920,12 @@ void onButtonClick(int btn) {
 }
 
 void onButtonLong(int btn) {
-    // 在录音笔模式下，禁用长按功能，防止一按住就退出！
     if (curPage == PG_VOICE) return;
 
     if (curPage == PG_PREVIEW) {
         if (btn == 0 || btn == 1) { showGlobalToast("进入菜单"); gotoPage(PG_ROOT); }
         return;
     }
-    
     if (btn == 0) { showGlobalToast("长按: 确认"); confirmCurrent(); }
     else { showGlobalToast("长按: 返回"); backAction(); }
 }
@@ -949,6 +937,9 @@ void setup() {
 
     recQueue = xQueueCreate(3, sizeof(CamFrame));
     xTaskCreatePinnedToCore(RecordTask, "RecordTask", 8192, NULL, 1, NULL, 0);
+    
+    // 启动独立的后台音频处理任务 (核心 0)
+    xTaskCreatePinnedToCore(AudioTask, "AudioTask", 4096, NULL, 1, NULL, 0);
 
     if (!tft.begin()) { Serial.println("TFT init failed"); }
     tft.setColorCorrection(true); tft.setRotation(tftRot); tft.fillScreen(C_BG);
@@ -959,6 +950,8 @@ void setup() {
 
     sdReady = initSD();
     if (!initCamera()) Serial.println("Camera init failed");
+    
+    initMic(); // 全局只初始化一次麦克风
 
     TJpgDec.setSwapBytes(false);
     TJpgDec.setCallback([](int16_t x, int16_t y, uint16_t w, uint16_t h, uint16_t *p) -> bool {
@@ -974,15 +967,11 @@ void loop() {
     
     if (curPage == PG_PREVIEW) {
         processRecording(); 
-        if (micRecording) processMicRecord(); 
         renderPreview();    
     } else if (curPage == PG_VOICE) {
-        if (micRecording) {
-            processMicRecord(); 
-            if (millis() - lastBarUpdate > 500) { 
-                lastBarUpdate = millis();
-                drawStatusBar();
-            }
+        if (micRecording && millis() - lastBarUpdate > 500) { 
+            lastBarUpdate = millis();
+            drawStatusBar();
         }
     }
 
@@ -993,6 +982,5 @@ void loop() {
         lastBarUpdate = millis();
     }
 
-    // 增加循环延时，大幅降低 CPU 占用和发热
     vTaskDelay(10 / portTICK_PERIOD_MS); 
 }
