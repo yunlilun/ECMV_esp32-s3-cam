@@ -6,6 +6,7 @@
 #include <TJpg_Decoder.h>
 #include <U8g2_for_Adafruit_GFX.h>
 
+
 // ================= 引脚 =================
 #define PWDN_GPIO_NUM  -1
 #define RESET_GPIO_NUM -1
@@ -176,6 +177,7 @@ private:
 
 // ================= 全局 =================
 St7789Panel tft;
+int16_t g_ox = 0, g_oy = 0;
 U8G2_FOR_ADAFRUIT_GFX u8g;
 Preferences prefs;
 sensor_t *sensor = nullptr;
@@ -576,8 +578,7 @@ void renderPreview() {
     esp_camera_fb_return(fb);
 }
 
-// 全局偏移供回调使用
-int16_t g_ox = 0, g_oy = 0;
+
 
 // ================= 页面渲染 =================
 void renderRoot();
@@ -1096,7 +1097,7 @@ void setup() {
     u8g.begin(tft);
     u8g.setFontMode(1);
     u8g.setFontDirection(0);
-    u8g.setFont(u8g2_font_wqy12_t_chinese3);
+    u8g.setFont(u8g2_font_wqy12_t_gb2312);
 
     // 按键
     pinMode(BUTTON1_GPIO, INPUT_PULLUP);
