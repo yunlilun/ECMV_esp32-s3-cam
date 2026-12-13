@@ -11,7 +11,7 @@
 #include <freertos/task.h>
 #include <driver/i2s.h>
 
-// ================= 开机图（保持你原来的数据） =================
+// ================= 开机图 =================
 const uint16_t splash_img_w = 320;
 const uint16_t splash_img_h = 240;
 const uint16_t splash_img[] PROGMEM = {
