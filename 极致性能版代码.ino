@@ -9,6 +9,14 @@
 #include <freertos/queue.h>
 #include <freertos/semphr.h>
 #include <freertos/task.h>
+#include <driver/i2s.h>
+
+// ================= 开机图（保持你原来的数据） =================
+const uint16_t splash_img_w = 320;
+const uint16_t splash_img_h = 240;
+const uint16_t splash_img[] PROGMEM = {
+    // ... 你的图片数据放这里 ...
+};
 
 // ================= 引脚 =================
 #define PWDN_GPIO_NUM  -1
@@ -40,6 +48,10 @@
 #define SD_CMD_PIN 38
 #define SD_D0_PIN  40
 
+#define I2S_MIC_SCK  41
+#define I2S_MIC_WS   42
+#define I2S_MIC_SD   2
+
 // ================= 颜色与布局 =================
 #define C_BG      0x0000
 #define C_FG      0xFFFF
@@ -52,7 +64,7 @@
 #define STATUS_BAR_Y 216
 #define STATUS_BAR_H 24
 
-// ================= ST7789 (极致提速版) =================
+// ================= ST7789 =================
 class St7789Panel : public Adafruit_GFX {
 public:
     St7789Panel() : Adafruit_GFX(240, 320) {}
@@ -86,7 +98,7 @@ public:
     }
     void drawPixel(int16_t x, int16_t y, uint16_t color) override {
         if (x < 0 || y < 0 || x >= width() || y >= height()) return;
-        displaySPI.beginTransaction(SPISettings(80000000, MSBFIRST, SPI_MODE0)); // 提速到 80MHz
+        displaySPI.beginTransaction(SPISettings(40000000, MSBFIRST, SPI_MODE0));
         digitalWrite(TFT_CS_GPIO, LOW); setWindow(x, y, x, y); displaySPI.write16(color);
         digitalWrite(TFT_CS_GPIO, HIGH); displaySPI.endTransaction();
     }
@@ -96,13 +108,9 @@ public:
         int32_t x1 = (int32_t)x + w > width() ? width() : (int32_t)x + w;
         int32_t y1 = (int32_t)y + h > height() ? height() : (int32_t)y + h;
         if (x1 <= x0 || y1 <= y0) return;
-        displaySPI.beginTransaction(SPISettings(80000000, MSBFIRST, SPI_MODE0));
+        displaySPI.beginTransaction(SPISettings(40000000, MSBFIRST, SPI_MODE0));
         digitalWrite(TFT_CS_GPIO, LOW); setWindow(x0, y0, x1-1, y1-1);
-        // 使用 32 位快速写入代替 16 位循环，提高填充速度
-        uint32_t color32 = (color << 16) | color;
-        int32_t count = (x1-x0)*(y1-y0);
-        while(count >= 2) { displaySPI.write32(color32); count -= 2; }
-        if(count) displaySPI.write16(color);
+        for (int32_t i = 0; i < (x1-x0)*(y1-y0); ++i) displaySPI.write16(color);
         digitalWrite(TFT_CS_GPIO, HIGH); displaySPI.endTransaction();
     }
     void drawRect(int16_t x, int16_t y, int16_t w, int16_t h, uint16_t color) override {
@@ -114,15 +122,14 @@ public:
         int32_t x1 = (int32_t)x + w > width() ? width() : (int32_t)x + w;
         int32_t y1 = (int32_t)y + h > height() ? height() : (int32_t)y + h;
         if (x1 <= x0 || y1 <= y0) return;
-        displaySPI.beginTransaction(SPISettings(80000000, MSBFIRST, SPI_MODE0));
+        displaySPI.beginTransaction(SPISettings(40000000, MSBFIRST, SPI_MODE0));
         digitalWrite(TFT_CS_GPIO, LOW); setWindow(x0, y0, x1-1, y1-1);
         static uint8_t rowBytes[1024]; size_t vw = (size_t)(x1 - x0);
         for (int32_t row = y0; row < y1; ++row) {
             size_t offset = (size_t)(row - y) * w + (x0 - x);
-            // 使用内置函数 __builtin_bswap16 快速翻转字节序，比手动移位快很多
-            uint16_t *p16 = (uint16_t*)rowBytes;
             for (size_t col = 0; col < vw; ++col) {
-                p16[col] = __builtin_bswap16(pixels[offset + col]);
+                uint16_t p = pixels[offset + col];
+                rowBytes[col*2] = (uint8_t)(p >> 8); rowBytes[col*2+1] = (uint8_t)p;
             }
             displaySPI.writeBytes(rowBytes, vw * 2);
         }
@@ -134,7 +141,7 @@ private:
     uint8_t panelRotation = 1;
     void writeCommand(uint8_t cmd) { writeCommandData(cmd, nullptr, 0); }
     void writeCommandData(uint8_t cmd, const uint8_t *data, size_t len) {
-        displaySPI.beginTransaction(SPISettings(80000000, MSBFIRST, SPI_MODE0));
+        displaySPI.beginTransaction(SPISettings(40000000, MSBFIRST, SPI_MODE0));
         digitalWrite(TFT_CS_GPIO, LOW); digitalWrite(TFT_DC_GPIO, LOW); displaySPI.transfer(cmd);
         if (len && data) { digitalWrite(TFT_DC_GPIO, HIGH); displaySPI.writeBytes(data, len); }
         digitalWrite(TFT_CS_GPIO, HIGH); displaySPI.endTransaction();
@@ -160,22 +167,26 @@ sensor_t *sensor = nullptr;
 bool sdReady = false;
 bool confirmDelete = false;
 
-int previewRes = FRAMESIZE_VGA;    
-int captureRes = FRAMESIZE_UXGA;   
-int previewQual = 12; // 预览画质（适中）
-int captureQual = 0;  // ★ 极致拍照画质（0 是无损极限，文件会很大）
+// ★ 分辨率策略
+int previewRes = FRAMESIZE_VGA;    // 预览: 640x480
+int captureRes = FRAMESIZE_QXGA;   // 拍照: 2048x1536（失败自动回退 UXGA -> VGA）
+int camQual = 12;
 
+// ★ 拍照状态（阻止预览渲染）
 volatile bool captureInProgress = false;
 volatile bool cameraSwitching = false;
 
+// ★ OSD（左下角状态栏左侧消息）
 String osdMessage = "";
 uint16_t osdColor = 0xFFFF;
 uint32_t osdUntil = 0;
 
+// ★ SD 剩余空间缓存
 uint64_t g_sdTotal = 0, g_sdFree = 0;
 int g_sdFreePct = 100;
 uint32_t g_sdLastUpdate = 0;
 
+// 录像
 volatile bool recording = false;
 File recFile;
 SemaphoreHandle_t recFileMutex = nullptr;
@@ -183,11 +194,13 @@ uint32_t recFrames = 0;
 uint32_t recStartMs = 0;
 uint32_t lastRecFrameMs = 0;
 
+// 菜单
 enum Page { PG_PREVIEW = 0, PG_ROOT, PG_FILES, PG_SYSINFO, PG_ABOUT };
 Page curPage = PG_PREVIEW;
 int menuIdx = 0;
+int menuTop = 0;
 uint32_t lastPreviewMs = 0;
-uint16_t tftInterval = 50; // ★ 目标 20 FPS (50ms 刷新一次)
+uint16_t tftInterval = 66;   // ★ 15 FPS 上限
 
 #define MAX_FILES 64
 String fileList[MAX_FILES];
@@ -197,6 +210,7 @@ int fileTop = 0;
 
 // ================= 前置声明 =================
 void loadSettings();
+void saveSettings();
 void ensureDirs();
 String getNextVideoFolder();
 String getNextPhotoPath();
@@ -293,7 +307,11 @@ void osdShow(const String& msg, uint16_t color, uint32_t ms) {
 }
 void osdError(const String& msg)   { osdShow("[错误] " + msg, C_RED, 3000); }
 void osdSuccess(const String& msg) { osdShow("[完成] " + msg, C_GREEN, 3000); }
-void showGlobalToast(const String& msg, uint32_t ms = 2000) { osdShow(msg, C_FG, ms); }
+
+// 兼容旧调用
+void showGlobalToast(const String& msg, uint32_t ms = 2000) {
+    osdShow(msg, C_FG, ms);
+}
 
 void updateSDStatus() {
     uint32_t now = millis();
@@ -321,47 +339,78 @@ void drawStatusBar() {
     u8g.setFont(u8g2_font_wqy12_t_gb2312);
     u8g.setBackgroundColor(0x0000);
 
+    // ---- 左侧 ----
     u8g.setForegroundColor(C_FG);
     if (captureInProgress) {
-        u8g.setCursor(6, STATUS_BAR_Y + 17); u8g.print("拍照中...");
+        u8g.setCursor(6, STATUS_BAR_Y + 17);
+        u8g.print("拍照中...");
     } else if (recording) {
         if ((millis() / 500) % 2 == 0) tft.fillRect(6, STATUS_BAR_Y + 8, 8, 8, C_RED);
         uint32_t sec = (millis() - recStartMs) / 1000;
-        char buf[24]; snprintf(buf, sizeof(buf), "REC %02u:%02u", sec / 60, sec % 60);
-        u8g.setCursor(20, STATUS_BAR_Y + 17); u8g.print(buf);
+        char buf[24];
+        snprintf(buf, sizeof(buf), "REC %02u:%02u", sec / 60, sec % 60);
+        u8g.setCursor(20, STATUS_BAR_Y + 17);
+        u8g.print(buf);
     } else if (millis() < osdUntil && osdMessage.length() > 0) {
-        u8g.setForegroundColor(osdColor); u8g.setCursor(6, STATUS_BAR_Y + 17); u8g.print(osdMessage.c_str()); u8g.setForegroundColor(C_FG);
+        u8g.setForegroundColor(osdColor);
+        u8g.setCursor(6, STATUS_BAR_Y + 17);
+        u8g.print(osdMessage.c_str());
+        u8g.setForegroundColor(C_FG);
     } else {
-        u8g.setCursor(6, STATUS_BAR_Y + 17); u8g.print("READY");
+        u8g.setCursor(6, STATUS_BAR_Y + 17);
+        u8g.print("READY");
     }
 
-    String rightText; uint16_t rcolor = C_FG;
-    if (!sdReady) { rightText = "SD: FAIL"; rcolor = C_RED; }
-    else if (recording || captureInProgress) {
+    // ---- 右侧 ----
+    String rightText;
+    uint16_t rcolor = C_FG;
+    if (!sdReady) {
+        rightText = "SD: FAIL";
+        rcolor = C_RED;
+    } else if (recording || captureInProgress) {
         rightText = formatSDInfo();
         if (g_sdFreePct < 5) rcolor = C_RED;
         else if (g_sdFreePct < 15) rcolor = C_YELLOW;
-    } else { rightText = "SD: OK"; }
+    } else {
+        rightText = "SD: OK";
+    }
     int w = u8g.getUTF8Width(rightText.c_str());
-    int x = 320 - w - 10; if (x < 90) x = 90;
-    u8g.setForegroundColor(rcolor); u8g.setCursor(x, STATUS_BAR_Y + 17); u8g.print(rightText.c_str()); u8g.setForegroundColor(C_FG);
+    int x = 320 - w - 10;
+    if (x < 90) x = 90;
+    u8g.setForegroundColor(rcolor);
+    u8g.setCursor(x, STATUS_BAR_Y + 17);
+    u8g.print(rightText.c_str());
+    u8g.setForegroundColor(C_FG);
 }
 
-// ================= 中心正方形框 =================
-#define BOX_HALF 80
+// ================= 中心正方形框（拍照中） =================
+#define BOX_HALF 80   // 160x160
+
 void drawCaptureBox(const char* title, int percent, uint16_t borderColor = C_FG) {
-    int cx = 160, cy = 108; int x0 = cx - BOX_HALF, y0 = cy - BOX_HALF;
+    int cx = 160, cy = 108;
+    int x0 = cx - BOX_HALF, y0 = cy - BOX_HALF;
+    // 半黑底 + 双线边框
     tft.fillRect(x0, y0, BOX_HALF*2, BOX_HALF*2, C_BG);
     tft.drawRect(x0, y0, BOX_HALF*2, BOX_HALF*2, borderColor);
     tft.drawRect(x0 + 3, y0 + 3, BOX_HALF*2 - 6, BOX_HALF*2 - 6, borderColor);
 
-    u8g.setForegroundColor(C_FG); u8g.setBackgroundColor(C_BG); u8g.setFont(u8g2_font_wqy12_t_gb2312);
-    int tw = u8g.getUTF8Width(title); u8g.setCursor(cx - tw/2, cy - 15); u8g.print(title);
+    u8g.setForegroundColor(C_FG);
+    u8g.setBackgroundColor(C_BG);
+    u8g.setFont(u8g2_font_wqy12_t_gb2312);
+
+    int tw = u8g.getUTF8Width(title);
+    u8g.setCursor(cx - tw/2, cy - 15);
+    u8g.print(title);
 
     if (percent >= 0) {
-        char buf[16]; snprintf(buf, sizeof(buf), "%d%%", percent);
-        int pw = u8g.getUTF8Width(buf); u8g.setCursor(cx - pw/2, cy + 12); u8g.print(buf);
-        int barW = 120, barH = 12; int bx = cx - barW/2, by = cy + 25;
+        char buf[16];
+        snprintf(buf, sizeof(buf), "%d%%", percent);
+        int pw = u8g.getUTF8Width(buf);
+        u8g.setCursor(cx - pw/2, cy + 12);
+        u8g.print(buf);
+
+        int barW = 120, barH = 12;
+        int bx = cx - barW/2, by = cy + 25;
         tft.drawRect(bx, by, barW, barH, C_FG);
         if (percent > 0) {
             int fillW = (barW - 4) * percent / 100;
@@ -371,7 +420,9 @@ void drawCaptureBox(const char* title, int percent, uint16_t borderColor = C_FG)
 }
 
 void clearCaptureBox() {
-    int cx = 160, cy = 108; tft.fillRect(cx - BOX_HALF, cy - BOX_HALF, BOX_HALF*2, BOX_HALF*2, C_BG); lastPreviewMs = 0;
+    int cx = 160, cy = 108;
+    tft.fillRect(cx - BOX_HALF, cy - BOX_HALF, BOX_HALF*2, BOX_HALF*2, C_BG);
+    lastPreviewMs = 0;   // 让下一帧立即渲染恢复画面
 }
 
 // ================= 按键状态机 =================
@@ -383,33 +434,39 @@ struct Button b2 = {BUTTON2_GPIO, HIGH, HIGH, 0, 0, false, false};
 #define LONG_PRESS_MS 600
 
 void resetButtonState(struct Button &b) {
-    bool raw = digitalRead(b.pin); uint32_t now = millis();
+    bool raw = digitalRead(b.pin);
+    uint32_t now = millis();
     b.lastRaw = raw; b.stable = raw; b.lastChange = now; b.pressStart = now;
     b.longFired = (raw == LOW); b.startupHeld = (raw == LOW);
 }
 
-void onButtonClick(int btn); void onButtonLong(int btn);
+void onButtonClick(int btn);
+void onButtonLong(int btn);
 
 void scanButton(struct Button &b, int id) {
-    bool raw = digitalRead(b.pin); uint32_t now = millis();
+    bool raw = digitalRead(b.pin);
+    uint32_t now = millis();
     if (raw != b.lastRaw) { b.lastRaw = raw; b.lastChange = now; }
     if ((now - b.lastChange) < DEBOUNCE_MS) return;
+
     bool ns = raw;
     if (ns != b.stable) {
         b.stable = ns;
         if (!b.stable) { b.pressStart = now; b.longFired = false; b.startupHeld = false; }
         else {
-            bool startupHeld = b.startupHeld; b.startupHeld = false;
+            bool startupHeld = b.startupHeld;
+            b.startupHeld = false;
             if (startupHeld || !b.longFired) onButtonClick(id);
         }
     }
     if (!b.stable && !b.longFired && (now - b.pressStart) >= LONG_PRESS_MS) {
-        b.longFired = true; onButtonLong(id);
+        b.longFired = true;
+        onButtonLong(id);
     }
 }
 
 // ================= 摄像头初始化 =================
-bool initCameraAt(framesize_t size, int quality, int xclk) {
+bool initCameraAt(framesize_t size, int quality) {
     camera_config_t c = {};
     c.ledc_channel = LEDC_CHANNEL_0; c.ledc_timer = LEDC_TIMER_0;
     c.pin_d0 = Y2_GPIO_NUM; c.pin_d1 = Y3_GPIO_NUM; c.pin_d2 = Y4_GPIO_NUM; c.pin_d3 = Y5_GPIO_NUM;
@@ -418,55 +475,63 @@ bool initCameraAt(framesize_t size, int quality, int xclk) {
     c.pin_sscb_sda = SIOD_GPIO_NUM; c.pin_sscb_scl = SIOC_GPIO_NUM;
     c.pin_pwdn = PWDN_GPIO_NUM; c.pin_reset = RESET_GPIO_NUM;
 
-    c.xclk_freq_hz = xclk;
+    bool hi = size >= FRAMESIZE_UXGA;
+    // ★ QXGA 也需要 20MHz 让传感器速度可用（原代码 hi 用 8MHz 会导致 QXGA 极慢）
+    c.xclk_freq_hz = 20000000;
     c.pixel_format = PIXFORMAT_JPEG;
     c.frame_size = size;
     c.jpeg_quality = quality;
-    c.fb_count = 2;
+    c.fb_count = 2;                        // 双缓冲
     c.fb_location = CAMERA_FB_IN_PSRAM;
-    c.grab_mode = CAMERA_GRAB_LATEST; 
+    c.grab_mode = hi ? CAMERA_GRAB_WHEN_EMPTY : CAMERA_GRAB_LATEST;
 
-    esp_err_t err = esp_camera_init(&c);
-    if (err != ESP_OK) return false;
+    if (esp_camera_init(&c) != ESP_OK) return false;
     sensor_t *s = esp_camera_sensor_get();
     if (!s) return false;
     sensor = s;
-    
     if (s->set_quality) s->set_quality(s, quality);
-    if (s->set_brightness) s->set_brightness(s, 1); 
-    if (s->set_contrast) s->set_contrast(s, 1);     
-    
     return true;
 }
 
+// ★ 高分辨率初始化 → 立即降到 VGA 预览
 bool initCamera() {
-    if (!initCameraAt(FRAMESIZE_VGA, previewQual, 20000000)) return false;
+    if (!initCameraAt((framesize_t)captureRes, camQual)) {
+        Serial.printf("Init %d failed, try UXGA\n", captureRes);
+        captureRes = FRAMESIZE_UXGA;
+        if (!initCameraAt((framesize_t)captureRes, camQual)) {
+            Serial.println("Init UXGA failed, try VGA");
+            captureRes = FRAMESIZE_VGA; previewRes = FRAMESIZE_VGA;
+            if (!initCameraAt((framesize_t)captureRes, camQual)) return false;
+        }
+    }
+    // 降到预览分辨率
+    if (sensor && captureRes != previewRes) {
+        sensor->set_framesize(sensor, (framesize_t)previewRes);
+        delay(200);
+        for (int i = 0; i < 3; i++) {
+            camera_fb_t *fb = esp_camera_fb_get();
+            if (fb) esp_camera_fb_return(fb);
+        }
+    }
     return true;
 }
 
-bool switchResolution(framesize_t size, int quality) {
+// ★ 分辨率切换（不重启驱动，画面定格）
+bool switchResolution(framesize_t size) {
     if (!sensor) return false;
     cameraSwitching = true;
-    
-    for (int i = 0; i < 3; i++) {
-        camera_fb_t *fb = esp_camera_fb_get();
-        if (fb) esp_camera_fb_return(fb);
-        vTaskDelay(10);
-    }
+    // 释放当前帧
+    camera_fb_t *fb = esp_camera_fb_get();
+    if (fb) esp_camera_fb_return(fb);
 
-    // ★ 同时切换分辨率和画质
     if (sensor->set_framesize(sensor, size) != 0) {
         cameraSwitching = false;
         return false;
     }
-    if (sensor->set_quality) {
-        sensor->set_quality(sensor, quality);
-    }
-    
-    delay(600);
-    
-    for (int i = 0; i < 5; i++) {
-        camera_fb_t *fb = esp_camera_fb_get();
+    delay(400);
+    // 丢弃过渡帧
+    for (int i = 0; i < 3; i++) {
+        fb = esp_camera_fb_get();
         if (fb) esp_camera_fb_return(fb);
     }
     cameraSwitching = false;
@@ -476,9 +541,8 @@ bool switchResolution(framesize_t size, int quality) {
 void restorePreviewResolution() {
     if (sensor) {
         sensor->set_framesize(sensor, (framesize_t)previewRes);
-        if (sensor->set_quality) sensor->set_quality(sensor, previewQual);
-        delay(150);
-        for (int i = 0; i < 3; i++) {
+        delay(100);
+        for (int i = 0; i < 2; i++) {
             camera_fb_t *fb = esp_camera_fb_get();
             if (fb) esp_camera_fb_return(fb);
         }
@@ -493,59 +557,92 @@ bool initSD() {
     return true;
 }
 
-// ================= 拍照 =================
+// ================= ★ 拍照：QXGA + 画面定格 + 中心框进度 =================
 bool doCapture() {
     if (!sdReady) { osdError("TF卡未挂载"); return false; }
     if (captureInProgress) return false;
 
     captureInProgress = true;
     drawStatusBar();
-    drawCaptureBox("极致画质...", 0);
-    delay(100);
 
-    // ★ 切换到 UXGA，并应用极致画质(0)
-    if (!switchResolution((framesize_t)captureRes, captureQual)) {
-        drawCaptureBox("切换失败", -1, C_RED); delay(500); clearCaptureBox();
-        osdError("切分辨率失败"); restorePreviewResolution(); captureInProgress = false; return false;
+    // 1) 画中心框（画面保持定格）
+    drawCaptureBox("拍摄中...", 0);
+    delay(80);
+
+    // 2) 切到 QXGA
+    if (!switchResolution((framesize_t)captureRes)) {
+        drawCaptureBox("切换失败", -1, C_RED);
+        delay(500);
+        clearCaptureBox();
+        osdError("切分辨率失败");
+        restorePreviewResolution();
+        captureInProgress = false;
+        return false;
     }
 
+    // 3) 抓帧
     camera_fb_t *fb = esp_camera_fb_get();
     if (!fb) {
-        drawCaptureBox("抓帧失败", -1, C_RED); delay(500); clearCaptureBox();
-        osdError("摄像头抓帧失败"); restorePreviewResolution(); captureInProgress = false; return false;
+        drawCaptureBox("抓帧失败", -1, C_RED);
+        delay(500);
+        clearCaptureBox();
+        osdError("摄像头抓帧失败");
+        restorePreviewResolution();
+        captureInProgress = false;
+        return false;
     }
 
-    Serial.printf("Actual Capture Resolution: %d x %d, Size: %d bytes\n", fb->width, fb->height, fb->len);
-
+    // 4) 创建文件
     String path = getNextPhotoPath();
     File f = SD_MMC.open(path, "w");
     if (!f) {
         esp_camera_fb_return(fb);
-        drawCaptureBox("创建失败", -1, C_RED); delay(500); clearCaptureBox();
-        osdError("无法创建文件"); restorePreviewResolution(); captureInProgress = false; return false;
+        drawCaptureBox("无法创建文件", -1, C_RED);
+        delay(500);
+        clearCaptureBox();
+        osdError("无法创建文件");
+        restorePreviewResolution();
+        captureInProgress = false;
+        return false;
     }
 
-    size_t total = fb->len; size_t written = 0; int lastPct = -1;
-    const size_t CHUNK = 4096; bool writeErr = false;
-    
+    // 5) 分块写入 + 真实百分比
+    size_t total = fb->len;
+    size_t written = 0;
+    int lastPct = -1;
+    const size_t CHUNK = 4096;
+    bool writeErr = false;
     while (written < total) {
         size_t toWrite = min(CHUNK, total - written);
         size_t w = f.write(fb->buf + written, toWrite);
         if (w != toWrite) { writeErr = true; break; }
         written += w;
         int pct = (int)(written * 100 / total);
-        if (pct != lastPct) { lastPct = pct; drawCaptureBox("保存中...", pct); }
+        if (pct != lastPct) {
+            lastPct = pct;
+            drawCaptureBox("拍摄中...", pct);
+        }
     }
-    f.flush(); f.close(); esp_camera_fb_return(fb);
+    f.flush();
+    f.close();
+    esp_camera_fb_return(fb);
 
     if (writeErr) {
         SD_MMC.remove(path);
-        drawCaptureBox("写入失败", -1, C_RED); delay(500); clearCaptureBox();
-        osdError("写入不完整"); restorePreviewResolution(); captureInProgress = false; return false;
+        drawCaptureBox("写入失败", -1, C_RED);
+        delay(500);
+        clearCaptureBox();
+        osdError("写入不完整");
+        restorePreviewResolution();
+        captureInProgress = false;
+        return false;
     }
 
+    // 6) 切回预览
     drawCaptureBox("恢复预览", 100);
     restorePreviewResolution();
+
+    // 7) 清框 + 左下角"存储完毕"
     clearCaptureBox();
     osdSuccess("存储完毕");
 
@@ -598,9 +695,10 @@ void stopRecording() {
 void processRecording() {
     if (!recording) return;
     uint32_t now = millis();
-    if ((uint32_t)(now - lastRecFrameMs) < 50) return; // 录像也试图跑满 20FPS
+    if ((uint32_t)(now - lastRecFrameMs) < 66) return;   // ★ 15 FPS
     lastRecFrameMs = now;
 
+    // SD 空间检查
     updateSDStatus();
     if (g_sdTotal > 0 && g_sdFreePct < 5) {
         stopRecording();
@@ -734,14 +832,13 @@ void renderSysInfo() {
     drawItem(row++, "空闲堆: " + String(ESP.getFreeHeap() / 1024) + "KB", false);
     drawItem(row++, "SD卡: " + String(sdReady ? "已挂载" : "未挂载"), false);
     drawItem(row++, "剩余: " + formatSDInfo(), false);
-    drawItem(row++, "拍照: UXGA(1600x1200)", false);
-    drawItem(row++, "画质: 极致(Q=0)", false);
-    drawItem(row++, "预览: VGA 20FPS", false);
+    drawItem(row++, "拍照: QXGA(2048x1536)", false);
+    drawItem(row++, "预览: VGA(640x480)", false);
 }
 
 void renderAbout() {
     drawHeader("关于/按键说明"); clearBody();
-    drawItem(0, "ECMV 相机 v6.0 (极速版)", false);
+    drawItem(0, "ECMV 相机 v5.0", false);
     drawItem(1, "按键1短按: 拍照", false);
     drawItem(2, "按键2短按: 录像开/关", false);
     drawItem(3, "长按任一键: 进入菜单", false);
@@ -751,7 +848,7 @@ void renderAbout() {
 
 // ================= 菜单操作 =================
 void gotoPage(Page p) {
-    curPage = p; 
+    curPage = p; menuTop = 0;
     if (p == PG_FILES) scanFiles();
     tft.fillRect(0, 0, 320, STATUS_BAR_Y, C_BG);
     if (p != PG_PREVIEW) renderPage();
@@ -759,10 +856,14 @@ void gotoPage(Page p) {
 }
 
 void loadSettings() {
-    previewRes = FRAMESIZE_VGA;
-    captureRes = FRAMESIZE_UXGA;
-    previewQual = 12;
-    captureQual = 0;
+    previewRes = prefs.getInt("pres", FRAMESIZE_VGA);
+    captureRes = prefs.getInt("cres", FRAMESIZE_QXGA);
+    camQual = prefs.getInt("qual", 12);
+}
+void saveSettings() {
+    prefs.putInt("pres", previewRes);
+    prefs.putInt("cres", captureRes);
+    prefs.putInt("qual", camQual);
 }
 
 void confirmCurrent() {
@@ -785,7 +886,7 @@ void confirmCurrent() {
                 if (buf) {
                     f.read(buf, sz); f.close();
                     uint8_t scale = 1;
-                    while (scale < 8 && (1600 / scale > 320 || 1200 / scale > STATUS_BAR_Y)) scale *= 2;
+                    while (scale < 8 && (2048 / scale > 320 || 1536 / scale > STATUS_BAR_Y)) scale *= 2;
                     tft.fillRect(0, 0, 320, STATUS_BAR_Y, C_BG);
                     TJpgDec.setJpgScale(scale);
                     g_ox = 0; g_oy = 0;
@@ -841,12 +942,14 @@ void onButtonClick(int btn) {
     }
 
     if (curPage == PG_PREVIEW) {
-        if (captureInProgress) return;
+        if (captureInProgress) return;   // 拍照中忽略
 
         if (btn == 0) {
+            // ★ 按键1 = 拍照
             if (recording) { osdError("录像中无法拍照"); return; }
             doCapture();
         } else {
+            // ★ 按键2 = 录像开关
             if (recording) stopRecording();
             else startRecording();
             drawStatusBar();
@@ -854,6 +957,7 @@ void onButtonClick(int btn) {
         return;
     }
 
+    // 菜单导航
     if (btn == 0) {
         if (menuIdx > 0) menuIdx--;
         if (curPage == PG_FILES && fileIdx > 0) fileIdx--;
@@ -887,6 +991,11 @@ void onButtonLong(int btn) {
 // ================= 开机画面 =================
 void showSplashScreen() {
     tft.fillScreen(C_BG);
+    int imgX = (320 - splash_img_w) / 2;
+    int imgY = (240 - splash_img_h) / 2;
+    if (splash_img_w > 0 && splash_img_h > 0) {
+        tft.pushRgb565(imgX, imgY, splash_img_w, splash_img_h, splash_img);
+    }
     int textY = 220;
     u8g.setFont(u8g2_font_wqy12_t_gb2312);
     u8g.setForegroundColor(C_FG);
@@ -900,7 +1009,9 @@ void showSplashScreen() {
 // ================= setup / loop =================
 void setup() {
     Serial.begin(115200);
-    
+    prefs.begin("ecmv", false);
+    loadSettings();
+
     if (!tft.begin()) { Serial.println("TFT init failed"); }
     tft.setColorCorrection(true); tft.setRotation(1);
 
@@ -918,6 +1029,7 @@ void setup() {
     pinMode(BUTTON1_GPIO, INPUT_PULLUP);
     pinMode(BUTTON2_GPIO, INPUT_PULLUP);
 
+    // 开机防误触
     uint32_t startWait = millis();
     while ((digitalRead(BUTTON1_GPIO) == LOW || digitalRead(BUTTON2_GPIO) == LOW)
            && (millis() - startWait < 3000)) delay(10);
@@ -925,7 +1037,7 @@ void setup() {
     sdReady = initSD();
     if (!sdReady) Serial.println("SD init failed");
 
-    if (!initCamera()) Serial.println("Camera init totally failed!");
+    if (!initCamera()) Serial.println("Camera init failed");
 
     TJpgDec.setSwapBytes(false);
     TJpgDec.setCallback([](int16_t x, int16_t y, uint16_t w, uint16_t h, uint16_t *p) -> bool {
@@ -935,6 +1047,7 @@ void setup() {
 
     delay(800);
 
+    // ★ 开机直接进预览
     gotoPage(PG_PREVIEW);
     resetButtonState(b1);
     resetButtonState(b2);
@@ -955,6 +1068,7 @@ void loop() {
         }
     }
 
+    // 状态栏刷新（REC 闪烁 / OSD 过期 / SD 剩余更新）
     static uint32_t lastBarUpdate = 0;
     if (millis() - lastBarUpdate > 500) {
         lastBarUpdate = millis();
